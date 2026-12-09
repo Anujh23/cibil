@@ -1,5 +1,13 @@
-# Render Blueprint: New > Blueprint > pick this repo. Secrets marked sync:false are typed in the Render dashboard,
-# never committed. Database = Neon Postgres (free, no expiry; Render's free Postgres is deleted after 30 days).
+# Render Blueprint: New > Blueprint > pick this repo. Creates the app AND its Postgres database (paid plans).
+# Secrets marked sync:false are typed in the Render dashboard, never committed.
+databases:
+  - name: cibil-db
+    plan: basic-256mb            # smallest paid Postgres (no 30-day expiry); holds no customer data
+    region: singapore            # same region as the app -> private connection
+    databaseName: cibil
+    user: cibil
+    ipAllowList: []              # no access from the internet: only services inside Render can connect
+
 services:
   - type: web
     name: cibil-file-desk
@@ -7,7 +15,7 @@ services:
     dockerfilePath: ./Dockerfile.web
     dockerContext: .
     region: singapore            # nearest Render region to India (there is no India region)
-    plan: free                   # free sleeps after 15 min idle (~1 min to wake) and is slow; starter = always on
+    plan: starter                # always on, 0.5 CPU / 512 MB (a month-end run peaks ~200 MB); standard = 2 GB
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
@@ -15,8 +23,10 @@ services:
         value: prod
       - key: SECRET_KEY
         generateValue: true      # random, made by Render
-      - key: DATABASE_URL        # Neon connection string (postgresql://...?sslmode=require)
-        sync: false
+      - key: DATABASE_URL
+        fromDatabase:            # Render fills in the private connection string
+          name: cibil-db
+          property: connectionString
       - key: BOOTSTRAP_ADMIN_EMAIL     # first admin, created only when there are no users yet
         sync: false
       - key: BOOTSTRAP_ADMIN_PASSWORD  # delete this setting after the first login
