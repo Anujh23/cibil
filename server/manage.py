@@ -6,7 +6,7 @@ import getpass
 import sys
 
 from .api_admin import create_user
-from .db import SessionLocal, init_db
+from .db import DB_SCHEMA, SessionLocal, engine, init_db
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -18,6 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     cu.add_argument("--role", choices=["admin", "user"], default="user")
     sub.add_parser("init-db", help="create tables")
     a = ap.parse_args(argv)
+    print(f"Database: {engine.url.render_as_string(hide_password=True)} | schema: {DB_SCHEMA or '(default)'}")
     init_db()
     if a.cmd == "init-db":
         print("Tables ready.")
