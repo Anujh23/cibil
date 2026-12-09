@@ -681,3 +681,17 @@ def test_first_upload_real_lr(user_c):
     assert hdr == ["NB37940001", "NAMANCPL", "W3", "23112026"]
     assert out["Curr/New Account No"].notna().sum() == j["summary"]["rows"] > 0
     assert not any(w["code"] == "base_not_uploaded_file" for w in j["warnings"])
+
+
+def test_table_json_blanks_are_json_safe():
+    import json
+
+    import numpy as np
+    import pandas as pd
+
+    from server.masking import table_json
+    df = pd.DataFrame({"Loan": ["A1", None], "Amount": [100.0, np.nan], "Name": ["Ravi", None],
+                       "Dt": [pd.Timestamp("2026-11-30"), pd.NaT], "N": pd.array([1, None], dtype="Int64")})
+    t = table_json(df)
+    json.dumps(t, allow_nan=False)                     # the Render 500: NaN in a response
+    assert t["rows"][1] == ["", "", "", "", ""] and t["rows"][0][0] == "A1"

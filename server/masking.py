@@ -61,6 +61,18 @@ def table_json(df: pd.DataFrame | None, limit: int | None = None) -> dict:
         return {"columns": [], "rows": [], "total": 0, "truncated": False}
     total = len(df)
     part = df.head(limit) if limit else df
-    m = mask_df(part.reset_index(drop=True)).replace({"nan": "", "None": "", "NaT": ""})
-    return {"columns": [str(c) for c in m.columns], "rows": m.values.tolist(), "total": total,
+    m = mask_df(part.reset_index(drop=True))
+    rows = [[_cell(v) for v in r] for r in m.itertuples(index=False, name=None)]
+    return {"columns": [str(c) for c in m.columns], "rows": rows, "total": total,
             "truncated": bool(limit and total > limit)}
+
+
+_BLANKS = {"nan", "None", "NaT", "<NA>"}
+
+
+def _cell(v) -> str:
+    """Plain text for the browser; blanks of any kind -> "" (pandas 3 keeps NaN after astype(str), which JSON rejects)."""
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    s = str(v)
+    return "" if s in _BLANKS else s
