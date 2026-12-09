@@ -20,6 +20,10 @@ services:
         sync: false
       - key: DB_SCHEMA           # app tables go here, never in the database's existing tables
         value: cibil_desk
+      - key: BOOTSTRAP_ADMIN_EMAIL     # first admin, written to cibil_desk.users at start (only if it has no users)
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD  # delete this setting after the first login
+        sync: false
       - key: TRACK_FROM
         value: "2026-12"
       - key: DUE_DAYS
