@@ -27,24 +27,37 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
 
 
 def bootstrap_admin() -> str | None:
-    """First admin on a host without a shell (Render free): BOOTSTRAP_ADMIN_EMAIL + BOOTSTRAP_ADMIN_PASSWORD env.
-    Only acts when the database has NO users at all; remove the password env var after the first login."""
-    email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip()
+    """Admin login from the host's settings (Render has no shell): BOOTSTRAP_ADMIN_EMAIL + BOOTSTRAP_ADMIN_PASSWORD.
+    On every start while both are set, that login is guaranteed to work: the account is created if missing, its
+    password is set if different, and it is made an active admin. Delete BOOTSTRAP_ADMIN_PASSWORD after logging in."""
+    email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
     pw = os.environ.get("BOOTSTRAP_ADMIN_PASSWORD", "")
     if not (email and pw):
         return None
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     from .models import User
     with SessionLocal() as db:
-        if db.scalar(select(func.count()).select_from(User)):
-            return None
         try:
-            u = api_admin.create_user(db, email, os.environ.get("BOOTSTRAP_ADMIN_NAME", "Admin"), "admin", pw)
+            u = db.scalar(select(User).where(User.email == email))
+            if u is None:
+                u = api_admin.create_user(db, email, os.environ.get("BOOTSTRAP_ADMIN_NAME", "Admin"), "admin", pw)
+                log.warning("Created the admin account %s from BOOTSTRAP_ADMIN_*.", u.email)
+            else:
+                auth.check_password_policy(pw)
+                changed = []
+                if not auth.verify_password(pw, u.password_hash):   # re-hash only when different (keeps sessions)
+                    u.password_hash = auth.hash_password(pw)
+                    changed.append("password set")
+                if u.role != "admin" or not u.is_active:
+                    u.role, u.is_active = "admin", True
+                    changed.append("made active admin")
+                db.commit()
+                log.warning("Admin account %s from BOOTSTRAP_ADMIN_*: %s.", u.email, ", ".join(changed) or "already OK")
         except ValueError as e:
             log.error("BOOTSTRAP_ADMIN_* not used: %s", e)
             return None
-    log.warning("Created the first admin account %s. Remove BOOTSTRAP_ADMIN_PASSWORD from the settings now.", u.email)
+    log.warning("BOOTSTRAP_ADMIN_PASSWORD is set - delete it from the settings once you have logged in.")
     return u.email
 
 

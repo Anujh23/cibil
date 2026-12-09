@@ -207,16 +207,29 @@ def test_static_assets_gated_and_content_types(client):
         assert a in html or a == "/css/app.css" and a in html
 
 
-def test_bootstrap_admin_only_when_no_users(client, monkeypatch):
+def test_bootstrap_admin_login_always_works(client, monkeypatch):
     from server import main as srv
-    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "boss@x.com")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "Boss@X.com")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "short")
     assert srv.bootstrap_admin() is None                                  # weak password -> refused, nothing made
     monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", PW)
-    assert srv.bootstrap_admin() == "boss@x.com"
+    assert srv.bootstrap_admin() == "boss@x.com"                          # created
     assert login(client, "boss@x.com").status_code == 200 and client.get("/api/me").json()["role"] == "admin"
-    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "other@x.com")
-    assert srv.bootstrap_admin() is None                                  # users exist -> never again
+    with SessionLocal() as s:
+        h1 = s.scalar(text("select password_hash from users where email='boss@x.com'"))
+    assert srv.bootstrap_admin() == "boss@x.com"                          # restart, same password -> untouched
+    with SessionLocal() as s:
+        assert s.scalar(text("select password_hash from users where email='boss@x.com'")) == h1
+        s.execute(text("update users set role='user', is_active=0 where email='boss@x.com'"))
+        s.commit()
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "A-new-strong-pass-99")
+    assert srv.bootstrap_admin() == "boss@x.com"                          # existing -> password reset, active admin
+    client.cookies.clear()
+    assert login(client, "boss@x.com").status_code == 401
+    assert login(client, "boss@x.com", "A-new-strong-pass-99").status_code == 200
+    assert client.get("/api/me").json()["role"] == "admin"
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_PASSWORD")
+    assert srv.bootstrap_admin() is None                                  # setting removed -> nothing happens
 
 
 def test_upload_cap(user_c):
