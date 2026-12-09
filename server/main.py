@@ -31,12 +31,12 @@ def bootstrap_admin() -> str | None:
     On every start while both are set, that login is guaranteed to work: the account is created if missing, its
     password is set if different, and it is made an active admin. Delete BOOTSTRAP_ADMIN_PASSWORD after logging in."""
     email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-    pw = os.environ.get("BOOTSTRAP_ADMIN_PASSWORD", "")
+    pw = os.environ.get("BOOTSTRAP_ADMIN_PASSWORD", "").strip()     # stray spaces pasted into the host settings
     if not (email and pw):
         return None
-    from sqlalchemy import select
+    from sqlalchemy import delete, select
 
-    from .models import User
+    from .models import LoginAttempt, User
     with SessionLocal() as db:
         try:
             u = db.scalar(select(User).where(User.email == email))
@@ -52,8 +52,9 @@ def bootstrap_admin() -> str | None:
                 if u.role != "admin" or not u.is_active:
                     u.role, u.is_active = "admin", True
                     changed.append("made active admin")
-                db.commit()
                 log.warning("Admin account %s from BOOTSTRAP_ADMIN_*: %s.", u.email, ", ".join(changed) or "already OK")
+            db.execute(delete(LoginAttempt).where(LoginAttempt.email == email))   # a restart unlocks a 429 lockout
+            db.commit()
         except ValueError as e:
             log.error("BOOTSTRAP_ADMIN_* not used: %s", e)
             return None

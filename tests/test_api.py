@@ -222,9 +222,12 @@ def test_bootstrap_admin_login_always_works(client, monkeypatch):
         assert s.scalar(text("select password_hash from users where email='boss@x.com'")) == h1
         s.execute(text("update users set role='user', is_active=0 where email='boss@x.com'"))
         s.commit()
-    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "A-new-strong-pass-99")
-    assert srv.bootstrap_admin() == "boss@x.com"                          # existing -> password reset, active admin
     client.cookies.clear()
+    for _ in range(5):
+        login(client, "boss@x.com", "wrong-password-123")
+    assert login(client, "boss@x.com").status_code == 429                 # locked out
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "  A-new-strong-pass-99 " + chr(10))
+    assert srv.bootstrap_admin() == "boss@x.com"                          # restart: password reset (trimmed), unlocked
     assert login(client, "boss@x.com").status_code == 401
     assert login(client, "boss@x.com", "A-new-strong-pass-99").status_code == 200
     assert client.get("/api/me").json()["role"] == "admin"
