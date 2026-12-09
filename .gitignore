@@ -1,0 +1,27 @@
+# customer data / generated files - must never be committed
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.pdf
+*.zip
+*.pkl
+outputs/
+LR_inputs/
+creditpey/
+.tmp/
+# databases and secrets
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# the ONLY spreadsheet allowed: blank official template (no customer data, checked)
+!cibil_core/assets/blank_template.xlsx

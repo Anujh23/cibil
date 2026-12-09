@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Log in - CIBIL File Desk</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,"><link rel="stylesheet" href="/public/login.css"></head>
+<body>
+<main class="loginbox">
+  <h1>CIBIL File Desk</h1>
+  <p class="muted">Log in to make and track bureau files.</p>
+  <div id="note" class="note hide" role="status"></div>
+  <form id="f">
+    <div class="f"><label for="email">Email</label><input id="email" type="email" autocomplete="username" required autofocus></div>
+    <div class="f"><label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required></div>
+    <button type="submit" id="go">Log in</button>
+  </form>
+  <p id="msg" class="msg" role="alert"></p>
+</main>
+<script src="/public/login.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+# Render Blueprint: New > Blueprint > pick this repo. Secrets marked sync:false are typed in the Render dashboard,
+# never committed. Database = Neon Postgres (free, no expiry; Render's free Postgres is deleted after 30 days).
+services:
+  - type: web
+    name: cibil-file-desk
+    runtime: docker
+    dockerfilePath: ./Dockerfile.web
+    dockerContext: .
+    region: singapore            # nearest Render region to India (there is no India region)
+    plan: free                   # free sleeps after 15 min idle (~1 min to wake) and is slow; starter = always on
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: ENV
+        value: prod
+      - key: SECRET_KEY
+        generateValue: true      # random, made by Render
+      - key: DATABASE_URL        # Neon connection string (postgresql://...?sslmode=require)
+        sync: false
+      - key: BOOTSTRAP_ADMIN_EMAIL     # first admin, created only when there are no users yet
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD  # delete this setting after the first login
+        sync: false
+      - key: TRACK_FROM
+        value: "2026-12"
+      - key: DUE_DAYS
+        value: "7"
