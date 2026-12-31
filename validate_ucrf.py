@@ -10,6 +10,7 @@ Usage:
   python validate_ucrf.py path.txt --excel path.xlsx
 """
 import argparse
+import itertools
 import re
 from datetime import date, datetime
 from pathlib import Path
@@ -98,21 +99,89 @@ def parse_record(rec):
     return segs
 
 
-def validate_txt(path, C):
-    raw = path.read_bytes()
-    text = raw.decode("ascii", errors="replace")
+_CHUNK = 1 << 20
+_OK_BYTES = bytes(range(32, 127)) + b"\n\r"
+
+
+def _body_chunks(path):
+    """The file as text with CR/LF removed (= raw.decode('ascii', 'replace').replace('\r','').replace('\n','')),
+    in pieces. ascii+replace maps each byte on its own, so chunking cannot change the text."""
+    with open(path, "rb") as fh:
+        while True:
+            b = fh.read(_CHUNK)
+            if not b:
+                return
+            yield b.decode("ascii", errors="replace").replace("\r", "").replace("\n", "")
+
+
+def _scan(path):
+    """Pass 1 (constant memory): printable / newline flags, first 146 body chars, body length, last 10 chars."""
+    printable, newline = True, False
+    with open(path, "rb") as fh:
+        while True:
+            b = fh.read(_CHUNK)
+            if not b:
+                break
+            if printable and b.translate(None, _OK_BYTES):
+                printable = False
+            if not newline and b"\n" in b:
+                newline = True
+    head, n, last = "", 0, ""
+    for t in _body_chunks(path):
+        if len(head) < 146:
+            head += t[:146 - len(head)]
+        n += len(t)
+        last = (last + t)[-10:]
+    return printable, newline, head, n, last
+
+
+def _records(path, start, length):
+    """Records of body[start:start+length] split like re.findall(".*?ES02[*][*]", ...): each ends with ES02**;
+    any remainder after the last ES02** is not a record (the framing check reports it)."""
+    buf, skip, left = "", start, length
+    for t in _body_chunks(path):
+        if skip:
+            if len(t) <= skip:
+                skip -= len(t)
+                continue
+            t, skip = t[skip:], 0
+        if left <= 0:
+            break
+        t = t[:left]
+        left -= len(t)
+        buf += t
+        pos = 0
+        while True:
+            k = buf.find("ES02**", pos)
+            if k < 0:
+                break
+            yield buf[pos:k + 6]
+            pos = k + 6
+        buf = buf[pos:]
+
+
+def validate_txt(path, C, keep_parsed=None):
+    """Streams the file twice (checks first, then record by record) instead of holding it in memory.
+    keep_parsed: return {loan: segments} (needed by cross_check_excel). Default: only when the Checker keeps
+    PASS rows (the CLI); the app's Checker(keep_pass=False) gets {} back and nothing is kept."""
+    path = Path(path)
+    if keep_parsed is None:
+        keep_parsed = C.keep_pass
+    printable, newline, hd, body_len, last10 = _scan(path)
     F = "FILE"
     C.check(re.fullmatch(r"[A-Za-z0-9_]+-\d{8}-\d{6}\.(txt|gpg)", path.name) is not None, F, "", "", "File name",
             path.name, "<MEMBER ID>-<DDMMYYYY>-<HHMMSS>.txt", "p.13")
-    C.check(all(32 <= b <= 126 or b in (10, 13) for b in raw), F, "", "", "Characters", "",
+    C.check(printable, F, "", "", "Characters", "",
             "only printable ASCII", "p.7")
-    C.check(b"\n" not in raw, F, "", "", "Record separator", "newline after header/records",
+    C.check(not newline, F, "", "", "Record separator", "newline after header/records",
             "spec defines no line breaks - confirm CIC accepts them on test upload", "p.10-11", "WARN")
 
-    body = text.replace("\r", "").replace("\n", "")
-    hd, rest = body[:146], body[146:]
-    C.check(rest.endswith("TRLR") and rest.count("TRLR") >= 1 and not rest[:-4].endswith("TRLR"), F, "TRLR", "",
-            "Trailer", rest[-4:], "exactly one TRLR, at the very end", "p.51")
+    rest_len = max(0, body_len - 146)                 # rest = body[146:]
+    rest_last = last10[-rest_len:] if rest_len else ""   # last (up to 10) chars of rest
+    trlr_end = rest_last.endswith("TRLR")
+    trlr_twice = rest_len >= 8 and rest_last[-8:-4] == "TRLR"     # rest[:-4].endswith("TRLR")
+    C.check(trlr_end and not trlr_twice, F, "TRLR", "",
+            "Trailer", rest_last[-4:], "exactly one TRLR, at the very end", "p.51")
     C.check(hd[0:4] in ("TUDF", "CONS"), F, "HD", "pos 1", "Segment Tag", hd[0:4], "TUDF or CONS", "p.14")
     C.check(hd[4:6] == "12", F, "HD", "pos 5", "Version", hd[4:6], "must be 12", "p.14")
     uid = hd[6:36].strip()
@@ -128,15 +197,17 @@ def validate_txt(path, C):
             hd[92:98], "space + zeros/spaces", "p.15")
     C.check(len(hd) == 146, F, "HD", "", "Header length", len(hd), "146 bytes", "p.14")
 
-    records = re.findall(r".*?ES02\*\*", rest[:-4])
-    C.check("".join(records) == rest[:-4], F, "", "", "Record framing", "",
+    rec_len = max(0, rest_len - 4)                    # rest[:-4]
+    framed = rec_len == 0 or (rec_len >= 6 and rest_last[-10:-4] == "ES02**")
+    C.check(framed, F, "", "", "Record framing", "",
             "every record ends with ES02** and nothing stray between records", "p.50")
     parsed = {}
-    for rec in records:
+    for rec in _records(path, 146, rec_len):
         segs = parse_record(rec)
         tl = dict(next((s[2] for s in segs if s[0] == "TL"), []))
         loan = tl.get("03", "?")
-        parsed[loan] = segs
+        if keep_parsed:
+            parsed[loan] = segs
         validate_record(segs, loan, uid, hdate, C)
     return parsed
 
@@ -451,10 +522,33 @@ TEMPLATE_IDS = [("Income Tax ID Number", "01"), ("Passport Number", "02"), ("Vot
 def template_to_tudf(xlsx):
     """Official TransUnion CIBIL Excel template -> TUDF text (exactly as CIBIL's converter would see the
     values), so the same spec checks run on the Excel the team actually uploads."""
+    return "".join(iter_tudf(xlsx))
+
+
+def write_tudf(xlsx, path):
+    """template_to_tudf(xlsx) written to `path` piece by piece - the same bytes as
+    Path(path).write_text(template_to_tudf(xlsx), encoding="ascii", errors="replace")."""
+    with open(path, "w", encoding="ascii", errors="replace") as fh:
+        for piece in iter_tudf(xlsx):
+            fh.write(piece)
+
+
+def iter_tudf(xlsx):
+    """template_to_tudf as pieces (header, then "\n" + record per loan, then "\n" + "TRLR"), reading the sheet
+    row by row (xlsx: path or binary file object)."""
     import openpyxl
-    ws = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)["Data Submission Form"]
-    rows = list(ws.iter_rows(min_row=6, values_only=True))
-    h6, hdr = rows[0], [str(h) if h is not None else "" for h in rows[4]]
+    wb = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
+    try:
+        yield from _tudf_pieces(wb["Data Submission Form"])
+    finally:
+        wb.close()
+
+
+def _tudf_pieces(ws):
+    it = ws.iter_rows(min_row=6, values_only=True)
+    top = list(itertools.islice(it, 5))
+    h6, hdr = top[0], [str(h) if h is not None else "" for h in top[4]]
+    del top
 
     def cell(v):
         if v is None:
@@ -468,8 +562,8 @@ def template_to_tudf(xlsx):
 
     header = ("TUDF12" + cell(h6[0]).ljust(30)[:30] + cell(h6[1]).ljust(16)[:16] + cell(h6[2]).ljust(2)[:2]
               + cell(h6[3]).ljust(8)[:8] + " " * 31 + "00000" + " " * 48)
-    recs = []
-    for vals in rows[5:]:
+    yield header
+    for vals in it:
         r = {h: cell(v) for h, v in zip(hdr, vals)}
         if not r.get("Curr/New Account No"):
             continue
@@ -513,8 +607,8 @@ def template_to_tudf(xlsx):
             if tag == "15" and v:
                 v = v.zfill(3)
             tl += f(tag, v)
-        recs.append(pn + idseg + pt + ec + pa + tl + "ES02**")
-    return "\n".join([header] + recs + ["TRLR"])
+        yield "\n" + pn + idseg + pt + ec + pa + tl + "ES02**"
+    yield "\n" + "TRLR"
 
 
 def main():
