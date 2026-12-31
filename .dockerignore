@@ -8,6 +8,7 @@
 *.db
 *.sqlite*
 outputs/
+golden/
 LR_inputs/
 creditpey/
 .tmp/

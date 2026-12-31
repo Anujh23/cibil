@@ -14,11 +14,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from . import api_admin, api_files, api_home, api_runs, auth, products
+from .api_files import MAX_UPLOAD, MAX_UPLOAD_MB
 from .db import SessionLocal, init_db
 
 log = logging.getLogger("cibil.server")
 STATIC = Path(__file__).parent / "static"
-MAX_UPLOAD = 60 * 1024 * 1024
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
 PUBLIC_FILES = {"login.html"}          # plus anything under static/public/
 MEDIA = {".js": "text/javascript", ".css": "text/css", ".html": "text/html"}      # fixed: OS registries differ
@@ -104,7 +104,7 @@ async def guard(request: Request, call_next):
         if cl is None and request.headers.get("content-type", "").startswith("multipart/"):
             return _headers(JSONResponse({"detail": "Content-Length required."}, status_code=411), api)
         if cl and cl.isdigit() and int(cl) > MAX_UPLOAD:
-            return _headers(JSONResponse({"detail": "Upload too large (max 60 MB per request)."}, status_code=413), api)
+            return _headers(JSONResponse({"detail": f"Upload too large (max {MAX_UPLOAD_MB} MB per request)."}, status_code=413), api)
     try:
         resp = await call_next(request)
     except Exception as exc:  # noqa: BLE001

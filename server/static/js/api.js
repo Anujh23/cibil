@@ -34,7 +34,7 @@
     try { body = await r.json(); } catch (e) { body = null; }
     if (!r.ok) {
       var err = new ApiError(r.status, body);
-      if (r.status === 413 && !(body && body.detail)) err.message = "The files are too big (limit is 60 MB in total per request).";
+      if (r.status === 413 && !(body && body.detail)) err.message = "The files are too big for the upload limit" + (CF.maxUploadMb ? " (" + CF.maxUploadMb + " MB in total)." : ".");
       throw err;
     }
     return body;

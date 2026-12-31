@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -21,6 +22,16 @@ from .models import User
 from .products import profile_for
 
 router = APIRouter()
+
+def _upload_mb() -> int:
+    raw = (os.environ.get("MAX_UPLOAD_MB") or "500").strip()
+    if not raw.isdigit() or not 1 <= int(raw) <= 2000:
+        raise RuntimeError("MAX_UPLOAD_MB must be a whole number of MB between 1 and 2000 (default 500).")
+    return int(raw)
+
+
+MAX_UPLOAD_MB = _upload_mb()               # all files of ONE request together (the run sends every file at once)
+MAX_UPLOAD = MAX_UPLOAD_MB * 1024 * 1024
 
 LOADERS = {"disbursal": ("load_disbursal", DISBURSAL_COLUMNS, "disbursal_date"),
            "collections": ("load_collections", COLLECTION_COLUMNS, "collected_date"),

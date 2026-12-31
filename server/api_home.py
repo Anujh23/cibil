@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from cibil_core import engine
 
 from . import api_runs
+from .api_files import MAX_UPLOAD_MB
 from .api_runs import APP_CYCLES, CYCLE_NAMES, OTHER, _iso, last_cycle_date
 from .auth import current_user
 from .db import get_db
@@ -47,7 +48,7 @@ def cycle_date(y: int, m: int, cycle: str) -> date:
 def brands(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return {"brands": [product_json(p) for p in all_profiles(db).values()]
             + [{"key": OTHER, "label": "Other payday brand", "product_type": "Payday", "custom": False}],
-            "cycles": [{"key": c, "name": CYCLE_NAMES[c]} for c in APP_CYCLES]}
+            "cycles": [{"key": c, "name": CYCLE_NAMES[c]} for c in APP_CYCLES], "max_upload_mb": MAX_UPLOAD_MB}
 
 
 @router.get("/api/cycle-info")

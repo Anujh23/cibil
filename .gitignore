@@ -7,6 +7,7 @@
 *.zip
 *.pkl
 outputs/
+golden/
 LR_inputs/
 creditpey/
 .tmp/

@@ -28,3 +28,5 @@ services:
         value: "2026-12"
       - key: DUE_DAYS
         value: "7"
+      - key: MAX_UPLOAD_MB          # all files of one run together; big files need RAM (see README_DEPLOY.md)
+        value: "500"

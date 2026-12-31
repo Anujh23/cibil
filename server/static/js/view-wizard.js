@@ -89,7 +89,15 @@
   function currentProblem() { return W.step === 2 ? step2Problem() : W.step === 3 ? step3Problem() : null; }
 
   // ------------------------------------------------------------ inspect
+  // the server refuses a request over the limit; say so here instead of uploading for minutes first
+  function tooBig(files) {
+    var lim = CF.maxUploadMb, tot = files.reduce(function (n, f) { return n + (f.size || 0); }, 0);
+    if (!lim || tot <= lim * 1048576) return null;
+    return new CF.ApiError(413, { detail: "The files are " + CF.fmtSize(tot) + " together; the upload limit is " + lim + " MB." });
+  }
   async function inspectEntry(kind, entry) {
+    var big = tooBig([entry.file]);
+    if (big) { entry.status = "failed"; entry.error = big.message; if (root && root.isConnected) { refreshKind(kind); refreshBar(); } return; }
     var fd = new FormData();
     fd.append("kind", kind);
     fd.append("brand", knownBrandKey());
@@ -443,6 +451,8 @@
     kindsNeeded().forEach(function (k) {
       W.files[k].forEach(function (e) { fd.append(k, e.file, e.file.name); });
     });
+    var big = tooBig(kindsNeeded().reduce(function (n, k) { return n.concat(W.files[k]); }, []).map(function (e) { return e.file; }));
+    if (big) { W.error = big; if (root && root.isConnected) { drawGenerateArea(out); refreshBar(); } return; }
     W.error = null; W.generating = true; W.t0 = Date.now();
     if (root && root.isConnected) { drawGenerateArea(out); refreshBar(); var st = root.querySelector(".stepper"); }
     var wiz = W;
@@ -465,7 +475,10 @@
       ["dragover", "drop"].forEach(function (ev) { window.addEventListener(ev, function (e) { if (!e.target.closest || !e.target.closest(".zone")) e.preventDefault(); }); });
     }
     if (!W) W = fresh();
-    if (!brandsCache || CF.brandsChanged) { brandsCache = (await CF.api("/api/brands")).brands; CF.brandsChanged = false; }
+    if (!brandsCache || CF.brandsChanged) {
+      var bj = await CF.api("/api/brands");
+      brandsCache = bj.brands; CF.maxUploadMb = bj.max_upload_mb || null; CF.brandsChanged = false;
+    }
     if (!cycleInfo) cycleInfo = await CF.api("/api/cycle-info");
     if (!alive()) return;
     var p = route.params;

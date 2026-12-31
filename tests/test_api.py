@@ -30,8 +30,7 @@ from server.models import Run, User
 
 ORIGIN = {"Origin": "http://testserver"}
 PW = "correct-horse-1"
-SCRATCH = Path("C:/Users/anujh/AppData/Local/Temp/claude/6f9b01c7b1bfff65/03ad03f4-5d3a-4df4-8015-ebf02a46e313/scratchpad")
-GOLDEN = SCRATCH / "GOLDEN_LR_ME_30112026.xlsx"
+GOLDEN = ROOT / "golden" / "GOLDEN_LR_ME_30112026.xlsx"       # verified LR ME file; customer data, git/docker-ignored
 LR = ROOT / "LR_inputs"
 REAL = {"prev": ROOT / "Consumer_W3_23112026_NB37940001_CPLR.xlsx",
         "disb": LR / "Lending Rupee_Disbursed_Reporting_Data (8).xlsx",
@@ -236,9 +235,25 @@ def test_bootstrap_admin_login_always_works(client, monkeypatch):
 
 
 def test_upload_cap(user_c):
-    r = user_c.post("/api/files/inspect", data={"kind": "disbursal"},
-                    files={"file": ("a.csv", b"x")}, headers={"Content-Length": str(61 * 1024 * 1024), **ORIGIN})
-    assert r.status_code in (413, 400, 422) or r.status_code == 413
+    from server.api_files import MAX_UPLOAD, MAX_UPLOAD_MB
+    assert MAX_UPLOAD_MB == 500 and user_c.get("/api/brands").json()["max_upload_mb"] == 500
+    ok = user_c.post("/api/files/inspect", data={"kind": "disbursal"}, files={"file": ("a.csv", b"x")},
+                     headers={"Content-Length": str(61 * 1024 * 1024), **ORIGIN})
+    assert ok.status_code != 413                                       # the old 60 MB cap is gone
+    r = user_c.post("/api/files/inspect", data={"kind": "disbursal"}, files={"file": ("a.csv", b"x")},
+                    headers={"Content-Length": str(MAX_UPLOAD + 1), **ORIGIN})
+    assert r.status_code == 413 and "500 MB" in r.json()["detail"]
+
+
+def test_upload_limit_setting_checked():
+    import subprocess, sys
+    code = "import server.api_files as a; print(a.MAX_UPLOAD_MB)"
+    env = {**os.environ, "MAX_UPLOAD_MB": "120"}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
+    assert out.stdout.strip() == "120"
+    env["MAX_UPLOAD_MB"] = "lots"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
+    assert out.returncode != 0 and "MAX_UPLOAD_MB" in out.stderr
 
 
 def test_prod_requires_secret(monkeypatch):
