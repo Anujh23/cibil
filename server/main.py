@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import api_admin, api_files, api_home, api_runs, auth, products
 from .api_files import MAX_UPLOAD, MAX_UPLOAD_MB
@@ -94,6 +95,11 @@ def _origin_ok(request: Request) -> bool:
     return urlparse(origin).netloc.lower() == (request.headers.get("host") or "").lower()
 
 
+def _signed_in(request: Request) -> bool:
+    with SessionLocal() as db:
+        return auth.user_from_request(request, db) is not None
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
     api = request.url.path.startswith("/api/")
@@ -103,8 +109,13 @@ async def guard(request: Request, call_next):
         cl = request.headers.get("content-length")
         if cl is None and request.headers.get("content-type", "").startswith("multipart/"):
             return _headers(JSONResponse({"detail": "Content-Length required."}, status_code=411), api)
-        if cl and cl.isdigit() and int(cl) > MAX_UPLOAD:
+        if MAX_UPLOAD and cl and cl.isdigit() and int(cl) > MAX_UPLOAD:
             return _headers(JSONResponse({"detail": f"Upload too large (max {MAX_UPLOAD_MB} MB per request)."}, status_code=413), api)
+        # FastAPI reads a multipart body (to a temp file) BEFORE current_user runs: refuse uploads from anyone not
+        # signed in here, before the body is read, so nobody can fill the disk without logging in.
+        if api and request.headers.get("content-type", "").startswith("multipart/") \
+                and not await run_in_threadpool(_signed_in, request):
+            return _headers(JSONResponse({"detail": "Please log in."}, status_code=401), api)
     try:
         resp = await call_next(request)
     except Exception as exc:  # noqa: BLE001

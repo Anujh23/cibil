@@ -24,14 +24,17 @@ from .products import profile_for
 router = APIRouter()
 
 def _upload_mb() -> int:
-    raw = (os.environ.get("MAX_UPLOAD_MB") or "500").strip()
-    if not raw.isdigit() or not 1 <= int(raw) <= 2000:
-        raise RuntimeError("MAX_UPLOAD_MB must be a whole number of MB between 1 and 2000 (default 500).")
+    raw = (os.environ.get("MAX_UPLOAD_MB") or "0").strip()
+    if not raw.isdigit() or int(raw) > 1_000_000:
+        raise RuntimeError("MAX_UPLOAD_MB must be a whole number of MB (0 = no limit, the default).")
     return int(raw)
 
 
-MAX_UPLOAD_MB = _upload_mb()               # all files of ONE request together (the run sends every file at once)
-MAX_UPLOAD = MAX_UPLOAD_MB * 1024 * 1024
+# All files of ONE request together (the run sends every file at once). Uploads are kept on disk, not in RAM, so the
+# limit only protects the server's disk. 0 = no limit (default, Anuj 2026-12-31).
+MAX_UPLOAD_MB = _upload_mb()
+MAX_UPLOAD: int | None = MAX_UPLOAD_MB * 1024 * 1024 if MAX_UPLOAD_MB else None
+HASH_CHUNK = 1024 * 1024
 
 LOADERS = {"disbursal": ("load_disbursal", DISBURSAL_COLUMNS, "disbursal_date"),
            "collections": ("load_collections", COLLECTION_COLUMNS, "collected_date"),
@@ -43,25 +46,62 @@ MULTI = {"disbursal", "collections", "addresses"}
 READ_FAIL = "We could not read this file. Check it is the right export and is not password protected."
 
 
-class NamedBytes(io.BytesIO):
-    def __init__(self, data: bytes, name: str):
-        super().__init__(data)
-        self.name = name
+class Upload(io.RawIOBase):
+    """Read-only, seekable view of one uploaded file. Starlette keeps an upload in a temp file on disk (past 1 MB), so
+    the loaders read it from there instead of from a copy in RAM. sha256/size are computed in 1 MB chunks.
+    close() is a no-op: the request owns the file, and the same view is read more than once (load, source columns)."""
+
+    def __init__(self, fh, name: str):
+        super().__init__()
+        self._fh, self.name = fh, name
+        h, size = hashlib.sha256(), 0
+        fh.seek(0)
+        while chunk := fh.read(HASH_CHUNK):
+            h.update(chunk)
+            size += len(chunk)
+        fh.seek(0)
+        self.sha256, self.size = h.hexdigest(), size
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> bytes:
+        return self._fh.read(-1 if size is None else size)
+
+    def readall(self) -> bytes:
+        return self._fh.read()
+
+    def readinto(self, b) -> int:
+        data = self._fh.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+        return self._fh.seek(pos, whence)
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def close(self) -> None:      # see class doc
+        pass
 
 
 def clean_name(name: str | None) -> str:
     return Path(str(name or "file").replace("\\", "/")).name[:200] or "file"
 
 
-def read_upload(up: UploadFile) -> tuple[bytes, str, str]:
-    data = up.file.read()
-    return data, hashlib.sha256(data).hexdigest(), clean_name(up.filename)
+def read_upload(up: UploadFile) -> Upload:
+    return Upload(up.file, clean_name(up.filename))
 
 
-def load_one(kind: str, data: bytes, name: str, overrides: dict | None = None) -> LoadResult:
+def load_one(kind: str, f: Upload, overrides: dict | None = None) -> LoadResult:
     """Never raises. Mirrors app.load_cached (without the cache)."""
+    name = f.name
     try:
-        f = NamedBytes(data, name)
+        f.seek(0)
         if kind == "previous":
             return inputs.load_previous(f)
         return getattr(inputs, LOADERS[kind][0])(f, overrides or None)
@@ -122,9 +162,10 @@ def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), over
             file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
     if kind not in KINDS:
         raise HTTPException(422, "Unknown file kind.")
-    data, sha, name = read_upload(file)
+    up = read_upload(file)
+    sha, name = up.sha256, up.name
     ov = parse_overrides(overrides)
-    res = load_one(kind, data, name, ov if kind != "previous" else None)
+    res = load_one(kind, up, ov if kind != "previous" else None)
     issues = list(res.issues)
     rows = 0 if res.df is None else len(res.df)
     bprof = profile_for(db, brand)
@@ -136,7 +177,7 @@ def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), over
         res_for_range = comb
     else:
         res_for_range = res
-    out = {"kind": kind, "name": name, "size": len(data), "sha256": sha, "rows": rows,
+    out = {"kind": kind, "name": name, "size": up.size, "sha256": sha, "rows": rows,
            "status": "errors" if any(i.level == "ERROR" for i in issues) or res.df is None
            else ("warnings" if any(i.level == "WARNING" for i in issues) else "ok"),
            "issues": issues_json(issues), "mapping": res.mapping or {}, "header_row": res.header_row,
@@ -145,7 +186,8 @@ def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), over
            "source_columns": []}
     if out["missing_required"]:
         try:
-            out["source_columns"] = list(inputs.source_columns(NamedBytes(data, name)))
+            up.seek(0)
+            out["source_columns"] = list(inputs.source_columns(up))
         except Exception:  # noqa: BLE001
             out["source_columns"] = []
     if kind == "previous" and res.meta:
@@ -154,5 +196,5 @@ def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), over
         out["meta"] = {"member_id": m.get("member_id"), "short_name": m.get("short_name"), "cycle": m.get("cycle"),
                        "date_reported": d.isoformat() if hasattr(d, "isoformat") else None}
         out["detected_brand"] = detected_brand_json(res)
-    audit(db, "inspect", request, user=user, file=name, sha256=sha, kind=kind, size=len(data))
+    audit(db, "inspect", request, user=user, file=name, sha256=sha, kind=kind, size=up.size)
     return out

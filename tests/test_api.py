@@ -236,24 +236,80 @@ def test_bootstrap_admin_login_always_works(client, monkeypatch):
 
 def test_upload_cap(user_c):
     from server.api_files import MAX_UPLOAD, MAX_UPLOAD_MB
-    assert MAX_UPLOAD_MB == 500 and user_c.get("/api/brands").json()["max_upload_mb"] == 500
-    ok = user_c.post("/api/files/inspect", data={"kind": "disbursal"}, files={"file": ("a.csv", b"x")},
-                     headers={"Content-Length": str(61 * 1024 * 1024), **ORIGIN})
-    assert ok.status_code != 413                                       # the old 60 MB cap is gone
-    r = user_c.post("/api/files/inspect", data={"kind": "disbursal"}, files={"file": ("a.csv", b"x")},
-                    headers={"Content-Length": str(MAX_UPLOAD + 1), **ORIGIN})
-    assert r.status_code == 413 and "500 MB" in r.json()["detail"]
+    assert MAX_UPLOAD_MB == 0 and MAX_UPLOAD is None                     # default: no limit
+    assert user_c.get("/api/brands").json()["max_upload_mb"] == 0
+    for mb in (61, 600, 5000):                                           # the old 60 MB / 500 MB caps are gone
+        ok = user_c.post("/api/files/inspect", data={"kind": "disbursal"}, files={"file": ("a.csv", b"x")},
+                         headers={"Content-Length": str(mb * 1024 * 1024), **ORIGIN})
+        assert ok.status_code != 413
+
+
+def test_upload_cap_when_set(monkeypatch):
+    import subprocess, sys
+    code = ("import os; os.environ['DATABASE_URL']='sqlite://'; from fastapi.testclient import TestClient; "
+            "from server.main import app; c = TestClient(app); "
+            "r = c.post('/api/files/inspect', files={'file': ('a.csv', b'x')}, "
+            "headers={'Origin': 'http://testserver', 'Content-Length': str(120 * 1024 * 1024 + 1)}); "
+            "print(r.status_code, r.json()['detail'])")
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "MAX_UPLOAD_MB": "120"},
+                         capture_output=True, text=True, cwd=ROOT)
+    assert out.stdout.strip().splitlines()[-1] == "413 Upload too large (max 120 MB per request).", out.stderr[-500:]
 
 
 def test_upload_limit_setting_checked():
     import subprocess, sys
-    code = "import server.api_files as a; print(a.MAX_UPLOAD_MB)"
+    code = "import server.api_files as a; print(a.MAX_UPLOAD_MB, a.MAX_UPLOAD)"
     env = {**os.environ, "MAX_UPLOAD_MB": "120"}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
-    assert out.stdout.strip() == "120"
+    assert out.stdout.strip() == f"120 {120 * 1024 * 1024}"
+    env["MAX_UPLOAD_MB"] = "0"                                         # 0 = no limit
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
+    assert out.stdout.strip() == "0 None"
+    no_cap = ("import os; os.environ['DATABASE_URL']='sqlite://'; from fastapi.testclient import TestClient; "
+              "from server.main import app; c = TestClient(app); "
+              "r = c.post('/api/files/inspect', files={'file': ('a.csv', b'x')}, "
+              "headers={'Origin': 'http://testserver', 'Content-Length': str(5000 * 1024 * 1024)}); print(r.status_code)")
+    out = subprocess.run([sys.executable, "-c", no_cap], env=env, capture_output=True, text=True, cwd=ROOT)
+    assert out.stdout.strip().splitlines()[-1] == "401", out.stderr[-500:]   # past any size gate (not 413): login next
     env["MAX_UPLOAD_MB"] = "lots"
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
     assert out.returncode != 0 and "MAX_UPLOAD_MB" in out.stderr
+
+
+def test_upload_refused_before_body_when_not_signed_in(client, monkeypatch):
+    import starlette.requests
+    from server import api_files
+
+    def boom(*a, **k):
+        raise AssertionError("the upload body was read")
+    monkeypatch.setattr(starlette.requests.Request, "_get_form", boom)     # FastAPI parses multipart through this
+    monkeypatch.setattr(api_files, "read_upload", boom)
+    big = {"file": ("a.csv", b"x" * (2 * 1024 * 1024))}
+    for path in ("/api/files/inspect", "/api/runs", "/api/runs/1/mark-uploaded"):
+        r = client.post(path, data={"kind": "disbursal"}, files=big)
+        assert r.status_code == 401 and r.json()["detail"] == "Please log in.", path
+    client.cookies.set(auth.COOKIE, "forged-token")
+    assert client.post("/api/files/inspect", data={"kind": "disbursal"}, files=big).status_code == 401
+    assert client.post("/api/login", json={"email": "x@x.com", "password": "nope-nope-nope"}).status_code == 401  # JSON: untouched
+
+
+def test_upload_view_streams_from_disk(user_c):
+    import hashlib
+
+    from server.api_files import Upload
+    body = ("Loan No,Disbursal Date\n" + "".join(f"LDR{i},01-11-2026\n" for i in range(120_000))).encode()
+    assert len(body) > 2 * 1024 * 1024                                  # past Starlette's 1 MB in-memory spool
+    r = user_c.post("/api/files/inspect", data={"kind": "disbursal", "brand": "LR"}, files={"file": ("big.csv", body)})
+    assert r.status_code == 200, r.text[:300]
+    j = r.json()
+    assert j["size"] == len(body) and j["sha256"] == hashlib.sha256(body).hexdigest() and j["name"] == "big.csv"
+    v = Upload(io.BytesIO(body), "big.csv")
+    assert (v.size, v.sha256) == (len(body), hashlib.sha256(body).hexdigest()) and v.tell() == 0
+    txt = io.TextIOWrapper(io.BufferedReader(v), encoding="utf-8", newline="")
+    assert txt.readline() == "Loan No,Disbursal Date\n"
+    txt.close()                                                          # closing a wrapper must not close the upload
+    v.seek(0)
+    assert v.read(7) == b"Loan No" and not v.closed and v.readable() and v.seekable()
 
 
 def test_prod_requires_secret(monkeypatch):

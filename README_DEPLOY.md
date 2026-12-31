@@ -30,7 +30,7 @@ Changing `SECRET_KEY` logs everyone out.
 | `DB_SCHEMA` | Postgres schema for all app tables (`cibil_desk`); unset locally |
 | `TRACK_FROM` | first month on the Home page, `YYYY-MM` |
 | `DUE_DAYS` | days after the reporting date the upload is due (default 7) |
-| `MAX_UPLOAD_MB` | upload limit for all files of one run together (default 500). Files are read in memory: about 13x the size for CSV, 30x for Excel, plus ~160 MB per run. Starter (512 MB RAM) is fine for ~20 MB of files; for bigger files pick an instance with more RAM |
+| `MAX_UPLOAD_MB` | upload limit for all files of one run together, in MB (default `0` = no limit; set a number to cap it). Uploads are kept in temp files on disk, not in memory, so this only protects the server's disk. Uploads from anyone not signed in are refused before the file is read |
 | `ALLOWED_ORIGINS` | extra allowed origins, comma separated (only for a custom domain setup) |
 
 ## Local run

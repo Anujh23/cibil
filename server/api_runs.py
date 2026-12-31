@@ -18,7 +18,8 @@ from cibil_core.compile import compile_inputs
 from cibil_core.profiles import detect_brand, new_brand_profile
 from cibil_core.schema import ACCOUNT_COL, LoadResult
 
-from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, date_range, issues_json, load_one, parse_overrides, read_upload)
+from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, Upload, date_range, issues_json, load_one, parse_overrides,
+                        read_upload)
 from .auth import audit, current_user
 from .db import get_db
 from .masking import table_json, mask_df
@@ -140,17 +141,17 @@ def create_run(request: Request,
         if not lst or len(lst) > MAX_FILES_PER_KIND:
             raise HTTPException(422, f"{KIND_TITLES[k]}: upload between 1 and {MAX_FILES_PER_KIND} files.")
 
-    # ---- read + hash every file (memory only)
-    raw: dict[str, list[tuple[bytes, str, str]]] = {k: [read_upload(f) for f in lst] for k, lst in uploads.items()}
-    inputs_meta = [{"kind": k, "name": n, "size": len(b), "sha256": s} for k in KINDS for b, s, n in raw[k]]
+    # ---- hash every file (read from the request's temp files on disk, never copied into RAM)
+    raw: dict[str, list[Upload]] = {k: [read_upload(f) for f in lst] for k, lst in uploads.items()}
+    inputs_meta = [{"kind": k, "name": u.name, "size": u.size, "sha256": u.sha256} for k in KINDS for u in raw[k]]
 
     # ---- load
     if first_upload:      # brand never reported: blank official template, every loan in the disbursal export goes in
         prev, prev_sha, prev_name = first_upload_base(member_id, short_name), None, "(first upload)"
     else:
-        prev_bytes, prev_sha, prev_name = raw["previous"][0]
-        prev = load_one("previous", prev_bytes, prev_name)
-        del prev_bytes
+        pu = raw["previous"][0]
+        prev_sha, prev_name = pu.sha256, pu.name
+        prev = load_one("previous", pu)
 
     # ---- brand / profile
     # A brand that is not in the product list is added to it automatically once its file is made without blockers
@@ -202,9 +203,9 @@ def create_run(request: Request,
 
     loaded: dict[str, LoadResult | None] = {"previous": prev}
     for kind in ("disbursal", "collections", "addresses"):
-        results = [load_one(kind, b, n, (ov_all.get(kind) or {}).get(n)) for b, _s, n in raw[kind]]
+        results = [load_one(kind, u, (ov_all.get(kind) or {}).get(u.name)) for u in raw[kind]]
         for i, res in enumerate(results):          # per-file rows + date range (no customer data) for the run history
-            im = next(x for x in inputs_meta if x["kind"] == kind and x["sha256"] == raw[kind][i][1] and "rows" not in x)
+            im = next(x for x in inputs_meta if x["kind"] == kind and x["sha256"] == raw[kind][i].sha256 and "rows" not in x)
             im["rows"] = 0 if res.df is None else len(res.df)
             dr = date_range(res.df, LOADERS[kind][2])
             im["date_min"], im["date_max"] = (dr["min"], dr["max"]) if dr else (None, None)
@@ -372,7 +373,8 @@ def mark_uploaded(run_id: int, request: Request, file: UploadFile | None = File(
     run = db.scalars(select(Run).where(Run.id == run_id).with_for_update()).first()
     if run is None:
         raise HTTPException(404, "Run not found.")
-    data, sha, name = read_upload(file) if file is not None else (b"", None, None)
+    up = read_upload(file) if file is not None else None
+    sha, name = (up.sha256, up.name) if up is not None else (None, None)
     if run.status != "draft":
         raise HTTPException(409, f"This run is already {run.status}.")
     if run.is_test:

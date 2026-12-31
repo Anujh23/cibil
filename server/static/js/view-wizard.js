@@ -89,7 +89,8 @@
   function currentProblem() { return W.step === 2 ? step2Problem() : W.step === 3 ? step3Problem() : null; }
 
   // ------------------------------------------------------------ inspect
-  // the server refuses a request over the limit; say so here instead of uploading for minutes first
+  // the server refuses a request over the limit; say so here instead of uploading for minutes first.
+  // CF.maxUploadMb is null when the server has no limit (MAX_UPLOAD_MB=0) -> never refused here.
   function tooBig(files) {
     var lim = CF.maxUploadMb, tot = files.reduce(function (n, f) { return n + (f.size || 0); }, 0);
     if (!lim || tot <= lim * 1048576) return null;
@@ -477,7 +478,7 @@
     if (!W) W = fresh();
     if (!brandsCache || CF.brandsChanged) {
       var bj = await CF.api("/api/brands");
-      brandsCache = bj.brands; CF.maxUploadMb = bj.max_upload_mb || null; CF.brandsChanged = false;
+      brandsCache = bj.brands; CF.maxUploadMb = bj.max_upload_mb > 0 ? bj.max_upload_mb : null; CF.brandsChanged = false;
     }
     if (!cycleInfo) cycleInfo = await CF.api("/api/cycle-info");
     if (!alive()) return;
