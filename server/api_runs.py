@@ -18,8 +18,8 @@ from cibil_core.compile import compile_inputs
 from cibil_core.profiles import detect_brand, new_brand_profile
 from cibil_core.schema import ACCOUNT_COL, LoadResult
 
-from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, Upload, date_range, issues_json, load_one, parse_overrides,
-                        read_upload)
+from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, Upload, date_range, file_rows, issues_json, load_one,
+                        parse_overrides, read_upload)
 from .auth import audit, current_user
 from .db import get_db
 from .masking import table_json, mask_df
@@ -203,11 +203,12 @@ def create_run(request: Request,
 
     loaded: dict[str, LoadResult | None] = {"previous": prev}
     for kind in ("disbursal", "collections", "addresses"):
-        results = [load_one(kind, u, (ov_all.get(kind) or {}).get(u.name)) for u in raw[kind]]
+        # pfx: rows of other products are dropped while reading (memory follows the brand, not the whole export)
+        results = [load_one(kind, u, (ov_all.get(kind) or {}).get(u.name), keep_prefixes=pfx) for u in raw[kind]]
         for i, res in enumerate(results):          # per-file rows + date range (no customer data) for the run history
             im = next(x for x in inputs_meta if x["kind"] == kind and x["sha256"] == raw[kind][i].sha256 and "rows" not in x)
-            im["rows"] = 0 if res.df is None else len(res.df)
-            dr = date_range(res.df, LOADERS[kind][2])
+            im["rows"] = file_rows(res)
+            dr = date_range(res.df, LOADERS[kind][2], res.prefix_skip)
             im["date_min"], im["date_max"] = (dr["min"], dr["max"]) if dr else (None, None)
         loaded[kind] = compile_inputs(kind, results, pfx)
     raw.clear()

@@ -87,6 +87,60 @@ def _date(v) -> date | None:
     return None
 
 
+class _Row:
+    """One input row, read-only: its values in a tuple + the column index shared by every row of the table.
+    Does what the engine does with a row dict (get, [k], in, len/bool, iteration, keys, items) at a fraction of a
+    dict's memory (a dict per row was most of a big run's RAM)."""
+    __slots__ = ("_ix", "_v")
+
+    def __init__(self, ix: dict, v: tuple):
+        self._ix, self._v = ix, v
+
+    def get(self, k, default=None):
+        i = self._ix.get(k)
+        return default if i is None else self._v[i]
+
+    def __getitem__(self, k):
+        return self._v[self._ix[k]]
+
+    def __contains__(self, k) -> bool:
+        return k in self._ix
+
+    def __len__(self) -> int:
+        return len(self._ix)
+
+    def __iter__(self):
+        return iter(self._ix)
+
+    def keys(self):
+        return self._ix.keys()
+
+    def values(self):
+        return iter(self._v)
+
+    def items(self):
+        return zip(self._ix, self._v)
+
+
+_CHUNK = 20_000
+
+
+def _records(df: pd.DataFrame, pos: list[int]):
+    """df.to_dict("records") of the rows at positions `pos`, in order - same values and types - built a chunk at a
+    time instead of one dict per row of the whole table at once."""
+    for s in range(0, len(pos), _CHUNK):
+        yield from df.iloc[pos[s:s + _CHUNK]].to_dict("records")
+
+
+def _rows_of(df: pd.DataFrame, pos: list[int], conv=None):
+    """(position, _Row) for the rows at `pos`; conv(value) is applied to every value if given."""
+    ix = None
+    for i, rec in zip(pos, _records(df, pos)):
+        if ix is None:
+            ix = {k: n for n, k in enumerate(rec)}
+        yield i, _Row(ix, tuple(rec.values()) if conv is None else tuple(conv(v) for v in rec.values()))
+
+
 def valid_ckyc(v) -> str:
     """CKYC = 14 digits; masked values like XXXXXXXXXX0901 are not reportable."""
     s = _s(v)
@@ -320,6 +374,7 @@ def _spec_check(xlsx_bytes: bytes, member: str) -> dict:
         now = datetime.now()
         t = Path(td) / f"{member}-{now:%d%m%Y}-{now:%H%M%S}.txt"
         t.write_text(tudf, encoding="ascii", errors="replace")
+        del tudf                              # the checker reads the file; don't hold the text twice
         C = vu.Checker(keep_pass=False)       # only non-passed rows are kept (memory)
         vu.validate_txt(t, C)
     bad = pd.DataFrame(C.rows, columns=["Loan", "Segment", "Tag", "Field", "Value", "Rule", "Spec page", "Result"])
@@ -390,26 +445,32 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                                                 "base for the next cycle."))
 
     # previous upload rows of this brand
-    pdf = prev.df.copy()
-    pdf[ACCOUNT_COL] = pdf[ACCOUNT_COL].map(_s)
-    all_prev = len(pdf)
-    pdf = pdf[pdf[ACCOUNT_COL].str.upper().str.startswith(prefixes)]
+    # (no copy of the whole table: the account numbers are mapped on their own and only this brand's rows are kept)
+    acc = prev.df[ACCOUNT_COL].map(_s)
+    all_prev = len(acc)
+    mine = acc.str.upper().str.startswith(prefixes)
+    pdf = prev.df[mine]
     if pdf.empty and not first_upload:
         raise ValueError(f"No loans starting with {', '.join(prefixes)} in the previous upload - wrong brand or file?")
-    prev_dups = sorted(pdf.loc[pdf[ACCOUNT_COL].duplicated(keep=False), ACCOUNT_COL].unique())
+    acc = acc[mine]
+    prev_dups = sorted(acc[acc.duplicated(keep=False)].unique())
     if prev_dups:
         issues.append(Issue("WARNING", "previous", f"The last CIBIL file has {len(prev_dups)} loan number(s) more than "
                                                    f"once - only the first row of each was carried forward.", prev_dups))
     p_by = {}
-    for r in pdf.to_dict("records"):
-        p_by.setdefault(r[ACCOUNT_COL], {k: _s(v) for k, v in r.items()})
+    p_keys = acc.tolist()
+    for i, r in _rows_of(pdf, range(len(pdf)), _s):        # every value as text (_s), like before
+        p_by.setdefault(p_keys[i], r)
+    del acc, mine, pdf, p_keys
 
     def by_loan(df, multi):
         out = {}
-        for r in df.to_dict("records"):
-            ln = _s(r.get("loan_no"))
-            if not ln or not ln.upper().startswith(prefixes):
-                continue
+        if "loan_no" not in df.columns:
+            return out
+        lns = [_s(v) for v in df["loan_no"]]
+        pos = [i for i, ln in enumerate(lns) if ln and ln.upper().startswith(prefixes)]
+        for i, r in _rows_of(df, pos):
+            ln = lns[i]
             if multi:
                 out.setdefault(ln, []).append(r)
             else:
@@ -577,21 +638,6 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
         issues.append(Issue("INFO", "output", f"{repeat_pans:,} customer(s) (same PAN) have more than one loan in the "
                                               f"file - this is allowed (repeat customers).", []))
 
-    header = {"member_id": member, "short_name": short, "cycle": cycle, "date_reported": ddmmyyyy(asof)}
-    sfx = "_SAMPLE" if sample_loans else ""
-    out_name = f"Consumer_{cycle}_{asof:%d%m%Y}_{member}_{profile['brand_suffix']}{sfx}.xlsx"
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-        tpl = Path(td) / "template.xlsx"
-        tpl.write_bytes(meta["template_bytes"])
-        out = Path(td) / out_name
-        write_cibil_template(tpl, out, header, rows)
-        xlsx_bytes = out.read_bytes()
-
-    spec = _spec_check(xlsx_bytes, member)
-    if spec["failed"]:
-        issues.append(Issue("WARNING", "output", f"{spec['failed']} spec check(s) failed - see the spec report "
-                                                 f"before uploading", []))
-
     # checklist
     row_by = {r["Curr/New Account No"]: r for r in rows}
     ck = []
@@ -606,10 +652,8 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                    "Note": note})
     checklist = pd.DataFrame(ck, columns=["Group", "Loan No", "Mobile", "Disbursal Status", "In file as",
                                           "Overdue", "DPD", "Note"]).sort_values(["Group", "Loan No"])
-    if left_out:
-        lost = checklist[checklist["Group"].str.startswith("1.")]["Loan No"].tolist()
-        issues.append(Issue("WARNING", "output", f"{len(lost)} loan(s) left out of the file (missing address/DOB/"
-                                                 f"PAN etc.) - fix in CRM and rerun", lost))
+    del ck
+    lost = checklist[checklist["Group"].str.startswith("1.")]["Loan No"].tolist() if left_out else None
     # cases to show by name (Anuj 2026-12-08): not closed in the disbursal export but never in the last CIBIL file,
     # and in the last CIBIL file, not in the disbursal export, and closed/written off from the collections
     # (still open -> no warning, just carried forward: Anuj 2026-12-09)
@@ -648,6 +692,29 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
         "Closing Payment": day(i_st["closed"]) or "none by the reporting date",
     } for ln, i_st in ignored], columns=["Loan No", "Customer Name", "Mobile", "Disbursed On", "Due Date",
                                          "Loan Amount", "Paid", "Disbursal Status", "Closing Payment"])
+    # The tables above are the last use of the per-loan lookups: free them before the template is written and
+    # spec-checked (the two biggest steps of a run), so those reuse that memory instead of adding to it.
+    brand_previous_rows = len(p_by)
+    del row_by, d_by, c_by, a_by, p_by
+
+    header = {"member_id": member, "short_name": short, "cycle": cycle, "date_reported": ddmmyyyy(asof)}
+    sfx = "_SAMPLE" if sample_loans else ""
+    out_name = f"Consumer_{cycle}_{asof:%d%m%Y}_{member}_{profile['brand_suffix']}{sfx}.xlsx"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        tpl = Path(td) / "template.xlsx"
+        tpl.write_bytes(meta["template_bytes"])
+        out = Path(td) / out_name
+        write_cibil_template(tpl, out, header, rows)
+        xlsx_bytes = out.read_bytes()
+
+    spec = _spec_check(xlsx_bytes, member)
+    if spec["failed"]:
+        issues.append(Issue("WARNING", "output", f"{spec['failed']} spec check(s) failed - see the spec report "
+                                                 f"before uploading", []))
+
+    if left_out:
+        issues.append(Issue("WARNING", "output", f"{len(lost)} loan(s) left out of the file (missing address/DOB/"
+                                                 f"PAN etc.) - fix in CRM and rerun", lost))
     buf = io.BytesIO()
     with pd.ExcelWriter(buf) as w:
         checklist.to_excel(w, sheet_name="Checklist", index=False)
@@ -671,7 +738,7 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                "ignored_closed": len(ignored_df), "first_upload": first_upload,
                "addresses_cleaned": addr_cleaned,
                "overdue_rows": sum(1 for r in rows if r.get("No of Days Past Due")),
-               "dropped_closed_in_previous": dropped, "previous_rows": all_prev, "brand_previous_rows": len(p_by),
+               "dropped_closed_in_previous": dropped, "previous_rows": all_prev, "brand_previous_rows": brand_previous_rows,
                "left_out": left_out, "spec_checks": spec["checks"], "spec_failed": spec["failed"],
                "previous_date": prev_date.strftime("%d-%m-%Y") if prev_date else "",
                "queries": int(queries["Loan No"].nunique()) if len(queries) else 0,

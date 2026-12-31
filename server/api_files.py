@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -97,14 +98,15 @@ def read_upload(up: UploadFile) -> Upload:
     return Upload(up.file, clean_name(up.filename))
 
 
-def load_one(kind: str, f: Upload, overrides: dict | None = None) -> LoadResult:
-    """Never raises. Mirrors app.load_cached (without the cache)."""
+def load_one(kind: str, f: Upload, overrides: dict | None = None, keep_prefixes=None) -> LoadResult:
+    """Never raises. Mirrors app.load_cached (without the cache). keep_prefixes (brand loan-number prefixes): rows of
+    other products are dropped while the file is read, so memory follows the brand's rows, not the whole export."""
     name = f.name
     try:
         f.seek(0)
         if kind == "previous":
             return inputs.load_previous(f)
-        return getattr(inputs, LOADERS[kind][0])(f, overrides or None)
+        return getattr(inputs, LOADERS[kind][0])(f, overrides or None, keep_prefixes=keep_prefixes or None)
     except Exception:  # noqa: BLE001 - details deliberately dropped (may hold customer values)
         return LoadResult(kind=kind, source_name=name, df=None, issues=[Issue("ERROR", kind, READ_FAIL)])
 
@@ -121,13 +123,32 @@ def missing_required(kind: str, res: LoadResult) -> list[str]:
     return [c for c, req, _t, _a in cols if req and c not in (res.mapping or {})]
 
 
-def date_range(df: pd.DataFrame | None, col: str | None) -> dict | None:
+def date_range(df: pd.DataFrame | None, col: str | None, skipped: dict | None = None) -> dict | None:
+    """min/max of a date column; `skipped` (LoadResult.prefix_skip) adds the rows of other products dropped while
+    reading, so a file's range is the same as before the product filter."""
     if df is None or col is None or col not in df.columns:
         return None
     vals = [v for v in df[col].tolist() if hasattr(v, "year") and not pd.isna(v)]
+    if skipped:
+        vals += [v for v in (skipped.get("date_min"), skipped.get("date_max")) if v is not None]
     if not vals:
         return None
     return {"min": min(vals).isoformat(), "max": max(vals).isoformat()}
+
+
+def file_rows(res: LoadResult) -> int:
+    """Rows the loader kept, counting rows of other products dropped while reading (as before the filter)."""
+    return (0 if res.df is None else len(res.df)) + ((res.prefix_skip or {}).get("rows") or 0)
+
+
+def form_prefixes(raw: str | None) -> tuple[str, ...]:
+    """'LDR, lp' -> ('LDR', 'LP'); only letters/digits, at most 6 prefixes."""
+    out = []
+    for p in re.split(r"[,\s]+", raw or ""):
+        p = p.strip().upper()
+        if p and re.fullmatch(r"[A-Z0-9]{1,10}", p) and p not in out:
+            out.append(p)
+    return tuple(out[:6])
 
 
 def parse_overrides(raw: str | None) -> dict:
@@ -159,19 +180,22 @@ def detected_brand_json(res: LoadResult) -> dict | None:
 
 @router.post("/api/files/inspect")
 def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), overrides: str = Form(""),
+            prefixes: str = Form(""),
             file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
     if kind not in KINDS:
         raise HTTPException(422, "Unknown file kind.")
     up = read_upload(file)
     sha, name = up.sha256, up.name
     ov = parse_overrides(overrides)
-    res = load_one(kind, up, ov if kind != "previous" else None)
-    issues = list(res.issues)
-    rows = 0 if res.df is None else len(res.df)
     bprof = profile_for(db, brand)
-    if kind in MULTI and bprof and res.df is not None:
+    # brand prefixes: the listed product's, else the ones the browser sent (Other brand / new brand); none = unfiltered
+    pfx = tuple(bprof["account_prefixes"]) if bprof else form_prefixes(prefixes)
+    res = load_one(kind, up, ov if kind != "previous" else None, keep_prefixes=pfx if kind in MULTI else None)
+    issues = list(res.issues)
+    rows = file_rows(res)
+    if kind in MULTI and pfx and res.df is not None:
         # cross-product guard (compile_inputs does it for a single file too, as in the app)
-        comb = compile_inputs(kind, [res], tuple(bprof["account_prefixes"]))
+        comb = compile_inputs(kind, [res], pfx)
         issues += [i for i in comb.issues if str(i.file).endswith("(combined)")]
         rows = 0 if comb.df is None else len(comb.df)
         res_for_range = comb

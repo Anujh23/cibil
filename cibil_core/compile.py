@@ -44,38 +44,73 @@ def compile_inputs(kind: str, results: list[LoadResult], prefixes: tuple[str, ..
     names = [r.source_name for r in results]
     issues: list[Issue] = []
     ck = f"{kind} (combined)"       # Issue.file for findings made here (UI shows per-file findings separately)
-    frames = []
+    picked = []                     # (file index, df, normalised loan numbers, rows to use)
     for idx, r in enumerate(results):
         for i in r.issues:          # keep each file's own findings, labelled with the file name
             issues.append(Issue(i.level, i.file, f"{r.source_name}: {i.message}", list(i.loans)))
         if r.df is None or "loan_no" not in r.df.columns:
             continue
-        df = r.df.copy()
-        df["loan_no"] = df["loan_no"].map(lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v))
-                                          else str(v).strip())
-        df = df[df["loan_no"] != ""]
+        src = r.df
+        ln = src["loan_no"].map(lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip())
+        sel = (ln != "").to_numpy()
         if prefixes:
-            mine = df["loan_no"].str.upper().str.startswith(prefixes)
-            other = df[~mine]
-            if len(other):
-                found = other["loan_no"].map(_prefix_of).value_counts()
+            mine = ln.str.upper().str.startswith(prefixes).to_numpy(dtype=bool) & sel
+            other_m = sel & ~mine
+            other_ln = ln[other_m]
+            # rows of other products the loader already dropped while reading (keep_prefixes) - same report as before
+            sk = r.prefix_skip if r.prefix_skip and r.prefix_skip.get("rows") else None
+            n_other = len(other_ln) + (sk["rows"] if sk else 0)
+            if n_other:
+                if sk:
+                    counts = dict(sk["by_prefix"])
+                    for p in other_ln.map(_prefix_of):
+                        counts[p] = counts.get(p, 0) + 1
+                    found = pd.Series(list(counts.values()), index=list(counts.keys()), dtype="int64") \
+                        .sort_values(ascending=False)       # = value_counts() on the rows (same counts, same order)
+                    loans = sorted(set(other_ln.unique()) | set(sk["smallest"]))[:200]
+                else:
+                    found = other_ln.map(_prefix_of).value_counts()
+                    loans = sorted(other_ln.unique())[:200]
                 desc = ", ".join(f"{p} {n:,}" for p, n in found.head(5).items())
                 if not mine.any():
                     issues.append(Issue("ERROR", ck,
-                                        f"{r.source_name}: none of its {len(df):,} loans start with "
-                                        f"{'/'.join(prefixes)} (found {desc}). This file belongs to another product - "
-                                        f"remove it or pick the right brand.", []))
+                                        f"{r.source_name}: none of its {int(sel.sum()) + (sk['rows'] if sk else 0):,} "
+                                        f"loans start with {'/'.join(prefixes)} (found {desc}). This file belongs to "
+                                        f"another product - remove it or pick the right brand.", []))
                 else:
                     issues.append(Issue("WARNING", ck,
-                                        f"{r.source_name}: {len(other):,} row(s) of another product ignored ({desc}). "
-                                        f"Only loans starting with {'/'.join(prefixes)} are used.",
-                                        sorted(other["loan_no"].unique())[:200]))
-            df = df[mine]
+                                        f"{r.source_name}: {n_other:,} row(s) of another product ignored ({desc}). "
+                                        f"Only loans starting with {'/'.join(prefixes)} are used.", loans))
+            sel = mine
+        picked.append((idx, src, ln, sel))
+
+    if not picked:
+        return LoadResult(kind, " + ".join(names), None, issues)
+    mapping = {}
+    for r in results:
+        for c, s in (r.mapping or {}).items():
+            mapping.setdefault(c, s)
+
+    # one file (the usual case): no merge work, so take the rows once instead of copy + concat + sorts (RAM peak).
+    # Same result as the general path below: disbursal loan numbers are already unique per file (the loader keeps the
+    # first row of each), collections/addresses are only de-duplicated across files.
+    if len(results) == 1:
+        idx, src, ln, sel = picked[0]
+        lns = ln[sel]
+        if not (kind == "disbursal" and lns.duplicated().any()):
+            out = src.copy(deep=False) if sel.all() else src[sel]
+            if not lns.equals(out["loan_no"]):
+                out = out.copy()
+                out["loan_no"] = lns.to_numpy()
+            out.index = pd.RangeIndex(len(out))
+            return LoadResult(kind, " + ".join(names), out, issues, mapping, meta={"files": names})
+
+    frames = []
+    for idx, src, ln, sel in picked:
+        df = src[sel].copy()
+        df["loan_no"] = ln[sel].to_numpy()
         df["_fidx"] = idx
         frames.append(df)
-
-    if not frames:
-        return LoadResult(kind, " + ".join(names), None, issues)
     comb = pd.concat(frames, ignore_index=True)
     n_in = len(comb)
 
@@ -119,9 +154,5 @@ def compile_inputs(kind: str, results: list[LoadResult], prefixes: tuple[str, ..
     if len(results) > 1:
         issues.append(Issue("INFO", ck, f"Combined {len(results)} files: {n_in:,} rows read, {len(comb):,} used "
                                           f"({comb['loan_no'].nunique():,} loans).", []))
-    mapping = {}
-    for r in results:
-        for c, s in (r.mapping or {}).items():
-            mapping.setdefault(c, s)
     return LoadResult(kind, " + ".join(names), comb.drop(columns="_fidx").reset_index(drop=True), issues, mapping,
                       meta={"files": names})

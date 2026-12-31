@@ -5,6 +5,7 @@ Nothing here raises on a messy file - problems come back as Issue objects in pla
 """
 from __future__ import annotations
 
+import bisect
 import codecs
 import csv
 import io
@@ -402,7 +403,7 @@ class _Rows:
         return max([",", "\t", ";", "|"], key=lambda c: first.count(c))
 
 
-def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool = False):
+def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool = False, make_filter=None):
     """Header = the best of the first 10 rows (_find_header), trailing blank heading cells dropped. Body = the rows
     below it, cut/padded to the header width, fully blank rows dropped - and only the columns `select(header)`
     returns are kept. -> (error Issue | None, header, header row index, {position: values}, n rows, select extra)."""
@@ -417,6 +418,7 @@ def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool 
     keep, extra = select(header) if select else ([], None)
     if header and not keep:
         keep = [0]                     # keeps the row count when no column matched
+    flt = make_filter(keep, extra) if make_filter else None     # False = row not stored (another product)
     cols: list[list] = [[] for _ in keep]
     caches: list[dict | None] = [{} for _ in keep]
     n = 0
@@ -439,11 +441,13 @@ def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool 
         for r in top[hdr + 1:]:
             r = r[:width]
             if any(c is not None for c in r):
-                add([r[i] if i < len(r) else None for i in keep])
+                r = [r[i] if i < len(r) else None for i in keep]
+                if flt is None or flt(r):
+                    add(r)
         del top
         rows.project(width, keep)
         for r in it:
-            if r is not None:
+            if r is not None and (flt is None or flt(r)):
                 add(r)
     if rows.error:
         return rows.error, header, hdr, {}, 0, extra
@@ -694,8 +698,75 @@ def _roi_to_percent(vals: list, kind: str, issues: list[Issue]) -> list:
 
 
 # ------------------------------------------------------------------ common pipeline
-def _common(file, kind: str, columns: list[tuple], overrides) -> tuple[LoadResult, pd.DataFrame | None, list, dict, list]:
-    """-> (result, raw table of ONLY the matched columns, header, {canonical: position in raw}, [])."""
+class _Skipped:
+    """Rows of another product, dropped while reading (keep_prefixes). Keeps only what compile_inputs needs to report
+    them exactly as before: how many rows the loader would have kept (disbursal: first row per loan; collections: rows
+    with a date and an amount; addresses: rows with an address), per-prefix counts in first-seen order, the 200
+    smallest loan numbers, and the date range of the kind's date column."""
+
+    _DATE = {"disbursal": "disbursal_date", "collections": "collected_date"}
+
+    def __init__(self, kind: str, prefixes: tuple[str, ...], pos: dict[str, int]):
+        from .compile import _prefix_of
+        self._prefix_of = _prefix_of
+        self.kind, self.prefixes = kind, prefixes
+        self.read = 0                  # all rows of other products
+        self.rows = 0                  # ... that the loader would have kept
+        self.by_prefix: dict[str, int] = {}
+        self.smallest: list[str] = []
+        self._small: set[str] = set()
+        self._seen: set[str] | None = set() if kind == "disbursal" else None
+        self.date_min = self.date_max = None
+        self._d = pos.get(self._DATE.get(kind, ""))
+        self._amt = pos.get("amount") if kind == "collections" else None
+        self._addr = pos.get("address") if kind == "addresses" else None
+        self._dcache: dict = {}
+
+    def _date(self, v):
+        c = self._dcache
+        if v not in c:
+            if len(c) > 50_000:
+                c.clear()
+            c[v] = _parse_date(v)[0]
+        return c[v]
+
+    def add(self, ln: str, row: list) -> None:
+        self.read += 1
+        if self._seen is not None:     # disbursal keeps the first row of a loan number
+            if ln in self._seen:
+                return
+            self._seen.add(ln)
+        d = self._date(row[self._d]) if self._d is not None else None
+        if self.kind == "collections":
+            if (self._d is not None and d is None) or (self._amt is not None and _parse_dec(row[self._amt])[0] is None):
+                return
+        elif self.kind == "addresses" and self._addr is not None and _conv_str("address", row[self._addr]) is None:
+            return
+        self.rows += 1
+        p = self._prefix_of(ln)
+        self.by_prefix[p] = self.by_prefix.get(p, 0) + 1
+        if d is not None and hasattr(d, "year"):
+            if self.date_min is None or d < self.date_min:
+                self.date_min = d
+            if self.date_max is None or d > self.date_max:
+                self.date_max = d
+        sm = self.smallest
+        if ln not in self._small and (len(sm) < 200 or ln < sm[-1]):
+            bisect.insort(sm, ln)
+            self._small.add(ln)
+            if len(sm) > 200:
+                self._small.discard(sm.pop())
+
+    def export(self) -> dict:
+        return {"prefixes": self.prefixes, "read": self.read, "rows": self.rows, "by_prefix": dict(self.by_prefix),
+                "smallest": list(self.smallest), "date_min": self.date_min, "date_max": self.date_max}
+
+
+def _common(file, kind: str, columns: list[tuple], overrides,
+            keep_prefixes=None) -> tuple[LoadResult, pd.DataFrame | None, list, dict, list]:
+    """-> (result, raw table of ONLY the matched columns, header, {canonical: position in raw}, []).
+    keep_prefixes: only rows whose loan number starts with one of these are stored (blank loan numbers are kept, so
+    the loader still reports them); other products are summarised in result.prefix_skip for compile_inputs."""
     src = _Src(file)
     try:
         res = LoadResult(kind=kind, source_name=src.name, df=None)
@@ -707,7 +778,31 @@ def _common(file, kind: str, columns: list[tuple], overrides) -> tuple[LoadResul
             found, iss = _match_columns(header, columns, overrides, kind)
             return sorted(set(found.values())), (found, iss)
 
-        err, header, hdr, cols, n, extra = _read_table(src, _alias_keys(columns), select)
+        skip: _Skipped | None = None
+        pfx = tuple(str(x).strip().upper() for x in keep_prefixes if str(x).strip()) if keep_prefixes else ()
+
+        def make_filter(keep, extra):
+            nonlocal skip
+            found = extra[0]
+            if not pfx or "loan_no" not in found:
+                return None
+            at = {i: k for k, i in enumerate(keep)}
+            li = at[found["loan_no"]]
+            skip = _Skipped(kind, pfx, {c: at[i] for c, i in found.items()})
+
+            def flt(row):            # same loan-number text as the loader (_conv_str) and compile_inputs (.strip())
+                ln = _conv_str("loan_no", row[li])
+                if ln is None:
+                    return True
+                ln = str(ln).strip()
+                if not ln or ln.upper().startswith(pfx):
+                    return True
+                skip.add(ln, row)
+                return False
+            return flt
+
+        err, header, hdr, cols, n, extra = _read_table(src, _alias_keys(columns), select,
+                                                       make_filter=make_filter if pfx else None)
         if err:
             err.file = kind
             res.issues.append(err)
@@ -722,7 +817,9 @@ def _common(file, kind: str, columns: list[tuple], overrides) -> tuple[LoadResul
         found = {c: pos[i] for c, i in found.items()}
         raw = pd.DataFrame(cols, dtype=object) if n else pd.DataFrame(columns=range(len(keep)), dtype=object)
         del cols
-        if raw.empty:
+        if skip is not None:
+            res.prefix_skip = skip.export()
+        if raw.empty and not (skip is not None and skip.read):    # only other products: compile_inputs says so
             res.issues.append(Issue("ERROR", kind, f"No data rows found in '{src.name}' below the column headings."))
         return res, raw, header, found, []
     finally:
@@ -779,13 +876,14 @@ def source_columns(file) -> list[str]:
             src.close()
 
 
-def load_disbursal(file, overrides: dict[str, str] | None = None) -> LoadResult:
-    return _safe("disbursal", _name_of(file), lambda: _load_disbursal(file, overrides))
+def load_disbursal(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+    return _safe("disbursal", _name_of(file), lambda: _load_disbursal(file, overrides, keep_prefixes))
 
 
-def _load_disbursal(file, overrides) -> LoadResult:
+def _load_disbursal(file, overrides, keep_prefixes=None) -> LoadResult:
     kind = "disbursal"
-    res, raw, header, found, _body = _common(file, kind, DISBURSAL_COLUMNS, overrides)
+    res, raw, header, found, _body = _common(file, kind, DISBURSAL_COLUMNS, overrides, keep_prefixes)
     if raw is None:
         return res
     if raw.empty:
@@ -840,13 +938,14 @@ def _load_disbursal(file, overrides) -> LoadResult:
     return res
 
 
-def load_collections(file, overrides: dict[str, str] | None = None) -> LoadResult:
-    return _safe("collections", _name_of(file), lambda: _load_collections(file, overrides))
+def load_collections(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+    return _safe("collections", _name_of(file), lambda: _load_collections(file, overrides, keep_prefixes))
 
 
-def _load_collections(file, overrides) -> LoadResult:
+def _load_collections(file, overrides, keep_prefixes=None) -> LoadResult:
     kind = "collections"
-    res, raw, header, found, _body = _common(file, kind, COLLECTION_COLUMNS, overrides)
+    res, raw, header, found, _body = _common(file, kind, COLLECTION_COLUMNS, overrides, keep_prefixes)
     if raw is None:
         return res
     if raw.empty:
@@ -874,13 +973,14 @@ def _load_collections(file, overrides) -> LoadResult:
     return res
 
 
-def load_addresses(file, overrides: dict[str, str] | None = None) -> LoadResult:
-    return _safe("addresses", _name_of(file), lambda: _load_addresses(file, overrides))
+def load_addresses(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+    return _safe("addresses", _name_of(file), lambda: _load_addresses(file, overrides, keep_prefixes))
 
 
-def _load_addresses(file, overrides) -> LoadResult:
+def _load_addresses(file, overrides, keep_prefixes=None) -> LoadResult:
     kind = "addresses"
-    res, raw, header, found, _body = _common(file, kind, ADDRESS_COLUMNS, overrides)
+    res, raw, header, found, _body = _common(file, kind, ADDRESS_COLUMNS, overrides, keep_prefixes)
     if raw is None:
         return res
     if raw.empty:

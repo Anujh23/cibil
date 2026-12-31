@@ -766,3 +766,49 @@ def test_table_json_blanks_are_json_safe():
     t = table_json(df)
     json.dumps(t, allow_nan=False)                     # the Render 500: NaN in a response
     assert t["rows"][1] == ["", "", "", "", ""] and t["rows"][0][0] == "A1"
+
+
+# ------------------------------------------------------------------ other products dropped while reading
+def _mixed_disb() -> bytes:
+    rows = [{"Loan No": f"LDR{100 + i}", "Disbursal Date": "2026-11-%02d" % (1 + i), "Loan Amount": 5000,
+             "Repay Date": "2026-11-28", "Status": "Disbursed", "ROI": 0.01, "Tenure": 15, "Name": NAME,
+             "DOB": "1990-01-01", "Gender": "Male", "Mobile": MOB, "Pancard": PAN} for i in range(3)]
+    rows += [{"Loan No": f"DTD{500 + i}", "Disbursal Date": "2025-01-%02d" % (1 + i), "Loan Amount": 100,
+              "Repay Date": "2025-01-28", "Status": "Closed", "ROI": 0.01, "Tenure": 15, "Name": NAME,
+              "DOB": "1990-01-01", "Gender": "Male", "Mobile": MOB, "Pancard": PAN} for i in range(5)]
+    return pd.DataFrame(rows).to_csv(index=False).encode()
+
+
+def test_inspect_drops_other_products_while_reading(user_c):
+    from cibil_core.compile import compile_inputs
+    mixed = _mixed_disb()
+    j = user_c.post("/api/files/inspect", data={"kind": "disbursal", "brand": "LR"}, files={"file": ("d.csv", mixed)}).json()
+    assert j["rows"] == 3 and j["date_range"] == {"min": "2026-11-01", "max": "2026-11-03"}
+    assert any("5 row(s) of another product ignored (DTD 5)" in i["message"] for i in j["issues"])
+    j2 = user_c.post("/api/files/inspect", data={"kind": "disbursal", "brand": "_other", "prefixes": "ldr"},
+                     files={"file": ("d.csv", mixed)}).json()
+    assert j2["rows"] == 3 and any("another product" in i["message"] for i in j2["issues"])
+    j3 = user_c.post("/api/files/inspect", data={"kind": "disbursal", "brand": "_other"}, files={"file": ("d.csv", mixed)}).json()
+    assert j3["rows"] == 8                                       # prefixes unknown -> unfiltered, as before
+    full = inputs.load_disbursal(io.BytesIO(mixed))
+    assert len(compile_inputs("disbursal", [full], ("LDR",)).df) == 3
+
+
+def test_run_drops_other_products_but_keeps_file_counts(user_c, monkeypatch, clock):
+    monkeypatch.setenv("TRACK_FROM", "2026-01")
+    seen = {}
+
+    def spy(profile, prev, d, c, a, asof, cycle, sample):
+        seen["loans"] = sorted(d.df["loan_no"])
+        seen["warn"] = [i.message for i in d.issues if "another product" in i.message]
+        return real(profile, prev, d, c, a, asof, cycle, sample)
+    fake_build_factory(monkeypatch)
+    real = api_runs.engine.build
+    monkeypatch.setattr(api_runs.engine, "build", spy)
+    j = post_run(user_c, disbursal=_mixed_disb())
+    assert j.status_code == 200, j.text[:300]
+    assert seen["loans"] == ["LDR100", "LDR101", "LDR102"] and seen["warn"] and "DTD 5" in seen["warn"][0]
+    ins = {i["kind"]: i for i in user_c.get(f"/api/runs/{j.json()['run']['id']}").json()["inputs"]}
+    # run history keeps the whole file's row count and date range, as before the filter
+    assert ins["disbursal"]["rows"] == 8 and ins["disbursal"]["date_min"] == "2025-01-01"
+    assert ins["disbursal"]["date_max"] == "2026-11-03"

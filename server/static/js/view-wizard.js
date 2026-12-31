@@ -102,6 +102,9 @@
     var fd = new FormData();
     fd.append("kind", kind);
     fd.append("brand", knownBrandKey());
+    // Other / new brand: send its loan-number prefixes when known, so other products' rows are skipped while reading
+    var pf = !isOther() || kind === "previous" ? [] : (W.goal === "first" ? prefixList() : (W.picked || []));
+    if (pf.length) fd.append("prefixes", pf.join(","));
     fd.append("file", entry.file, entry.file.name);
     try {
       entry.res = await CF.api("/api/files/inspect", { method: "POST", form: fd });

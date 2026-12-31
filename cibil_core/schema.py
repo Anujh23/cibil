@@ -105,6 +105,8 @@ class LoadResult:
     header_row: int = 0                       # 0-based row index where the header was found
     meta: dict[str, Any] = field(default_factory=dict)      # previous: {"member_id","short_name","cycle",
                                                             #  "date_reported": date, "template_bytes": bytes}
+    prefix_skip: dict[str, Any] | None = None   # rows of other products dropped while reading (keep_prefixes):
+                                                # {"prefixes","read","rows","by_prefix","smallest","date_min","date_max"}
 
     @property
     def ok(self) -> bool:
