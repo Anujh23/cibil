@@ -69,3 +69,27 @@ def test_status_as_of_reporting_date():
     assert "TST000000000000005" not in out.index and "TST000000000000005" in ignored
     assert "TST000000000000006" in out.index and "TST000000000000006" in missed
     assert "TST000000000000001" not in out.index
+
+
+def test_dob_after_loan_date_is_left_out_not_a_format_failure():
+    """A DOB after the disbursal date fails CIBIL's DOB <= loan dates rule and would block the whole file ->
+    the loan is left out and listed for CRM, like a missing DOB; the rest of the file stays uploadable."""
+    bad = PERSON.replace("1990-01-15", "2026-12-01")
+    disb = inputs.load_disbursal(_csv("disb.csv", DISB_HDR + "\n"
+                                      + f"TST000000000000007,{PERSON},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"
+                                      + f"TST000000000000008,{bad},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"))
+    coll = inputs.load_collections(_csv("coll.csv", "Loan No,Collected Date,Collected Amount,Status\n"))
+    addr = inputs.load_addresses(_csv("addr.csv", "Loan No.,Address,Pincode,State,Address Type\n" + "".join(
+        f"{ln},Flat 12 Shanti Nagar Near Ram Mandir Baner Road Pune,411045,Maharashtra,Home\n"
+        for ln in ("TST000000000000007", "TST000000000000008"))))
+    prev = inputs.first_upload_base("NB00000001", "TESTNBFC")
+    res = engine.build(profiles.new_brand_profile("Test (TST)", ["TST"], "TST"), prev, disb, coll, addr,
+                       date(2026, 11, 30), "ME")
+    out = pd.read_excel(io.BytesIO(res.template_xlsx), sheet_name="Data Submission Form", header=9, dtype=str)
+    accs = set(out[ACCOUNT_COL].dropna())
+    assert "TST000000000000007" in accs and "TST000000000000008" not in accs
+    assert res.spec_report["failed"] == 0
+    assert res.summary["left_out"] == 1
+    left = res.checklist[res.checklist["Group"].str.startswith("1.")]
+    assert list(left["Loan No"]) == ["TST000000000000008"]
+    assert "after the loan date" in " ".join(left.astype(str).values.ravel())

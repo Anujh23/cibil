@@ -408,6 +408,10 @@ def new_row(prof, d_row, addr_rows, member, short):
         problems.append("name missing/invalid")
     if not dob:
         problems.append("date of birth missing/invalid")
+    elif _date(d_row.get("disbursal_date")) and dob > _date(d_row.get("disbursal_date")):
+        # CIBIL needs DOB <= every loan date (spec p.18); a wrong DOB would fail the format check and block the whole
+        # file -> leave the loan out and list it for CRM, like a missing DOB (CWL old book had 5 such loans)
+        problems.append("date of birth after the loan date - wrong DOB")
     if not g:
         problems.append("gender missing")
     if not (valid_pan(pan) or mob):
