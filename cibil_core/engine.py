@@ -74,6 +74,21 @@ def _i(v) -> int:
     return half_up(_d(v)) if not _blank(v) else 0
 
 
+# No loan to a customer under 18 on the disbursal date (Anuj 2026-12-31). NO upper age limit (Anuj 2026-12-31:
+# verified LR/CPY/CWL files have genuine customers aged 59-62 - they must be reported).
+MIN_AGE = 18
+
+
+def age_years(dob: date, on: date) -> int:
+    """Full years on `on` (negative when the DOB is after `on`)."""
+    return on.year - dob.year - ((on.month, on.day) < (dob.month, dob.day))
+
+
+def under_age(dob: date | None, on: date | None) -> bool:
+    """True when the customer was younger than MIN_AGE on `on` (full years; a DOB after `on` counts too)."""
+    return bool(dob and on) and age_years(dob, on) < MIN_AGE
+
+
 def _date(v) -> date | None:
     if _blank(v):
         return None
@@ -408,10 +423,10 @@ def new_row(prof, d_row, addr_rows, member, short):
         problems.append("name missing/invalid")
     if not dob:
         problems.append("date of birth missing/invalid")
-    elif _date(d_row.get("disbursal_date")) and dob > _date(d_row.get("disbursal_date")):
-        # CIBIL needs DOB <= every loan date (spec p.18); a wrong DOB would fail the format check and block the whole
-        # file -> leave the loan out and list it for CRM, like a missing DOB (CWL old book had 5 such loans)
-        problems.append("date of birth after the loan date - wrong DOB")
+    elif under_age(dob, _date(d_row.get("disbursal_date"))):
+        # Under 18 on the disbursal date = wrong DOB (CWL old book: 2025 dates saved as DOB). Also covers a DOB after
+        # the loan date, which fails CIBIL's DOB <= loan dates rule and would block the whole file.
+        problems.append(f"age under {MIN_AGE} at disbursal - wrong DOB")
     if not g:
         problems.append("gender missing")
     if not (valid_pan(pan) or mob):
@@ -626,6 +641,10 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
         r["Current/New Member Code"], r["Current/New Member Short Name"] = member, short
         rows.append(apply_state(profile, r, st, d_by.get(ln), asof))
         carried += 1
+        if under_age(_date(p.get("Date of Birth")), _date(p.get("Date Opened/Disbursed"))):
+            # already with CIBIL -> keep reporting it (dropping it would leave a stale open account), but flag it
+            log.append((ln, f"Wrong DOB: age under {MIN_AGE} at disbursal in the last CIBIL file - still reported "
+                            f"because CIBIL already has this loan; fix the DOB in CRM"))
         if ln not in d_by:
             no_sheet.append(ln)
         log += [(ln, n) for n in st["notes"]]

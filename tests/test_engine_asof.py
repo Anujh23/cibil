@@ -71,25 +71,40 @@ def test_status_as_of_reporting_date():
     assert "TST000000000000001" not in out.index
 
 
-def test_dob_after_loan_date_is_left_out_not_a_format_failure():
-    """A DOB after the disbursal date fails CIBIL's DOB <= loan dates rule and would block the whole file ->
-    the loan is left out and listed for CRM, like a missing DOB; the rest of the file stays uploadable."""
-    bad = PERSON.replace("1990-01-15", "2026-12-01")
-    disb = inputs.load_disbursal(_csv("disb.csv", DISB_HDR + "\n"
-                                      + f"TST000000000000007,{PERSON},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"
-                                      + f"TST000000000000008,{bad},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"))
+def test_customer_under_18_at_disbursal_is_left_out_no_upper_limit():
+    """No loan to a customer under 18: such a DOB is wrong (CWL old book had 2025 dates saved as DOB). The loan is
+    left out and listed for CRM like a missing DOB. A DOB after the loan date (which would also fail CIBIL's
+    DOB <= loan dates check and block the whole file) is the same case. Turning 18 ON the disbursal day is fine."""
+    loans = {  # loan -> DOB; all disbursed 2026-11-25
+        "TST000000000000007": "1990-01-15",   # adult -> in the file
+        "TST000000000000008": "2026-12-01",   # DOB after the loan date -> left out
+        "TST000000000000009": "2026-06-23",   # age 0 -> left out
+        "TST000000000000010": "2008-11-25",   # 18th birthday on the disbursal day -> in the file
+        "TST000000000000011": "2008-11-26",   # one day short of 18 -> left out
+        "TST000000000000012": "1962-11-25",   # 64 - NO upper age limit -> in the file
+    }
+    disb = inputs.load_disbursal(_csv("disb.csv", DISB_HDR + "\n" + "".join(
+        f"{ln},{PERSON.replace('1990-01-15', dob)},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"
+        for ln, dob in loans.items())))
     coll = inputs.load_collections(_csv("coll.csv", "Loan No,Collected Date,Collected Amount,Status\n"))
     addr = inputs.load_addresses(_csv("addr.csv", "Loan No.,Address,Pincode,State,Address Type\n" + "".join(
-        f"{ln},Flat 12 Shanti Nagar Near Ram Mandir Baner Road Pune,411045,Maharashtra,Home\n"
-        for ln in ("TST000000000000007", "TST000000000000008"))))
-    prev = inputs.first_upload_base("NB00000001", "TESTNBFC")
-    res = engine.build(profiles.new_brand_profile("Test (TST)", ["TST"], "TST"), prev, disb, coll, addr,
-                       date(2026, 11, 30), "ME")
+        f"{ln},Flat 12 Shanti Nagar Near Ram Mandir Baner Road Pune,411045,Maharashtra,Home\n" for ln in loans)))
+    res = engine.build(profiles.new_brand_profile("Test (TST)", ["TST"], "TST"),
+                       inputs.first_upload_base("NB00000001", "TESTNBFC"), disb, coll, addr, date(2026, 11, 30), "ME")
     out = pd.read_excel(io.BytesIO(res.template_xlsx), sheet_name="Data Submission Form", header=9, dtype=str)
-    accs = set(out[ACCOUNT_COL].dropna())
-    assert "TST000000000000007" in accs and "TST000000000000008" not in accs
+    assert set(out[ACCOUNT_COL].dropna()) == {"TST000000000000007", "TST000000000000010", "TST000000000000012"}
     assert res.spec_report["failed"] == 0
-    assert res.summary["left_out"] == 1
+    assert res.summary["left_out"] == 3
     left = res.checklist[res.checklist["Group"].str.startswith("1.")]
-    assert list(left["Loan No"]) == ["TST000000000000008"]
-    assert "after the loan date" in " ".join(left.astype(str).values.ravel())
+    assert sorted(left["Loan No"]) == ["TST000000000000008", "TST000000000000009", "TST000000000000011"]
+    assert "age under 18 at disbursal" in " ".join(left.astype(str).values.ravel())
+
+
+def test_under_age_helper():
+    assert engine.under_age(date(2008, 11, 25), date(2026, 11, 25)) is False
+    assert engine.under_age(date(2008, 11, 26), date(2026, 11, 25)) is True
+    assert engine.under_age(date(2025, 8, 31), date(2025, 4, 22)) is True      # DOB after the loan date
+    assert engine.under_age(None, date(2026, 1, 1)) is False                    # missing DOB is its own rule
+    assert engine.under_age(date(2004, 2, 29), date(2022, 2, 28)) is True       # leap-day birthday: 18 on 1 March
+    assert engine.under_age(date(2004, 2, 29), date(2022, 3, 1)) is False
+    assert engine.under_age(date(1940, 1, 1), date(2026, 11, 25)) is False     # no upper limit
