@@ -108,3 +108,32 @@ def test_under_age_helper():
     assert engine.under_age(date(2004, 2, 29), date(2022, 2, 28)) is True       # leap-day birthday: 18 on 1 March
     assert engine.under_age(date(2004, 2, 29), date(2022, 3, 1)) is False
     assert engine.under_age(date(1940, 1, 1), date(2026, 11, 25)) is False     # no upper limit
+
+
+def test_loans_failing_the_format_check_are_left_out_and_the_rest_is_downloadable():
+    """A loan carried from the last file with bad data fails CIBIL's format check. It must not block the file
+    (Anuj 2026-12-31): the loan is taken out and listed, the file is written again and passes every check."""
+    good, broken = "TST000000000000021", "TST000000000000022"
+    disb = inputs.load_disbursal(_csv("disb.csv", DISB_HDR + "\n"
+                                      + f"{good},{PERSON},30000,20,1,36000,2026-12-15,2026-11-25,Disbursed\n"
+                                      + f"{broken},{PERSON},30000,30,1,39000,2026-12-10,2026-11-10,Disbursed\n"))
+    coll = inputs.load_collections(_csv("coll.csv", "Loan No,Collected Date,Collected Amount,Status\n"))
+    addr = inputs.load_addresses(_csv("addr.csv", "Loan No.,Address,Pincode,State,Address Type\n" + "".join(
+        f"{ln},Flat 12 Shanti Nagar Near Ram Mandir Baner Road Pune,411045,Maharashtra,Home\n" for ln in (good, broken))))
+    prev = inputs.first_upload_base("NB00000001", "TESTNBFC")
+    prev.meta.update({"first_upload": False, "date_reported": date(2026, 11, 23)})
+    row = {c: None for c in prev.df.columns}
+    row.update({ACCOUNT_COL: broken, "Date Opened/Disbursed": "10112026", "Date of Birth": "01122026"})  # DOB > opened
+    prev.df = pd.DataFrame([row])
+    res = engine.build(profiles.new_brand_profile("Test (TST)", ["TST"], "TST"), prev, disb, coll, addr,
+                       date(2026, 11, 30), "ME")
+    out = pd.read_excel(io.BytesIO(res.template_xlsx), sheet_name="Data Submission Form", header=9, dtype=str)
+    assert set(out[ACCOUNT_COL].dropna()) == {good}
+    assert res.spec_report["failed"] == 0 and res.spec_report["removed_loans"] == 1
+    f = res.spec_report["failures"]                                      # the reasons stay downloadable
+    assert set(f[f["Result"].isin(["FAIL", "FIELD-REJECT"])]["Loan"]) == {broken}
+    assert res.summary["rows"] == 1 and res.summary["format_left_out"] == 1 and res.summary["left_out"] == 1
+    left = res.checklist[res.checklist["Group"].str.startswith("1.")]
+    assert list(left["Loan No"]) == [broken]
+    assert "format check failed" in left["Note"].iloc[0] and "DOB" in left["Note"].iloc[0]
+    assert all(r["Curr/New Account No"] == good for r in res.rows)

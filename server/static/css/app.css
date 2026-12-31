@@ -234,6 +234,7 @@ dialog h3{margin-bottom:var(--s3)}
 .elapsed{font-size:25px;font-weight:600}
 .err-box{background:var(--err-bg);border:1px solid var(--err-line);border-radius:var(--r);padding:var(--s3) var(--s4);margin-bottom:var(--s4)}
 .err-box ul{margin:var(--s2) 0 0;padding-left:20px}
+.warn-box{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:var(--r);padding:var(--s3) var(--s4);margin-bottom:var(--s4)}
 .ok-box{background:var(--ok-bg);border:1px solid var(--ok-line);border-radius:var(--r);padding:var(--s3) var(--s4)}
 .chev:before{content:"\25B6";font-size:11px}
 .tablewrap{overflow-x:auto}

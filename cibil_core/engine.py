@@ -501,6 +501,20 @@ def _spec_check(xlsx, member: str) -> dict:
             "warnings": int((bad["Result"] == "WARN").sum()) if len(bad) else 0, "failures": bad}
 
 
+def _loan_failures(spec: dict, accounts: set) -> dict:
+    """{loan: 'Field: rule; ...'} for loans of the file with a FAIL / FIELD-REJECT (file-level rows are skipped)."""
+    f = spec.get("failures")
+    if not spec.get("failed") or f is None or not len(f):
+        return {}
+    hard = f[f["Result"].isin(["FAIL", "FIELD-REJECT"]) & f["Loan"].isin(accounts)]
+    out: dict = {}
+    for ln, field, rule in zip(hard["Loan"], hard["Field"], hard["Rule"]):
+        txt = f"{field}: {rule}"
+        if txt not in out.get(ln, ""):
+            out[ln] = f"{out[ln]}; {txt}" if ln in out else txt
+    return out
+
+
 # ------------------------------------------------------------------ main entry
 def _group(note: str) -> str:
     n = note.lower()
@@ -845,11 +859,54 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
             tpl.write_bytes(meta["template_bytes"])
         out = Path(tdir.name) / out_name
         write_cibil_template(tpl, out, header, rows.rows)
+        spec = _spec_check(out, member)       # checked from the file on disk
+
+        # A loan that fails CIBIL's format check must not block the whole file (Anuj 2026-12-31: the correct data
+        # must always be downloadable) -> take those loans out, list them for CRM, write and check the file again.
+        # File-level failures (header, file name...) cannot be fixed that way and still block the download.
+        removed, removed_rows, removed_fails = {}, {}, []
+        for _ in range(3):
+            bad = _loan_failures(spec, rows.accounts())
+            if not bad:
+                break
+            removed.update(bad)
+            f = spec["failures"]
+            removed_fails.append(f[f["Loan"].isin(bad)])
+            kept = _Out(None, False, store)   # rows are final already (address cleaned) -> no second clean
+            for r in rows.rows:
+                if r[_Out.ACC] in bad:
+                    removed_rows[r[_Out.ACC]] = r
+                else:
+                    kept.append(r)
+            kept.addr_cleaned = rows.addr_cleaned
+            rows = kept
+            write_cibil_template(tpl, out, header, rows.rows)
+            spec = _spec_check(out, member)
+        if removed:
+            f = spec["failures"]
+            spec["failures"] = pd.concat(removed_fails + [f], ignore_index=True)
+            spec["removed_loans"] = len(removed)
+            left_out += len(removed)
+            checklist.loc[checklist["Loan No"].isin(removed), "In file as"] = "not in file"
+            extra = pd.DataFrame([{
+                "Group": _group("left out"), "Loan No": ln,
+                "Mobile": _s((removed_rows.get(ln) or {}).get("Telephone No.Mobile")), "Disbursal Status": "",
+                "In file as": "not in file", "Overdue": (removed_rows.get(ln) or {}).get("Amt Overdue"),
+                "DPD": (removed_rows.get(ln) or {}).get("No of Days Past Due"),
+                "Note": f"Left out of the file: format check failed - {why}"} for ln, why in removed.items()],
+                columns=checklist.columns)
+            checklist = pd.concat([checklist, extra], ignore_index=True).sort_values(["Group", "Loan No"])
+            lost = checklist[checklist["Group"].str.startswith("1.")]["Loan No"].tolist()
+            for df in (missed_df, no_sheet_df):
+                if len(df):
+                    df.loc[df["Loan No"].isin(removed), "Reported As"] = "NOT in file: format check failed"
+            issues.append(Issue("WARNING", "output", f"{len(removed)} loan(s) failed CIBIL's format check and were "
+                                                     f"left out of the file - see the checklist and the format "
+                                                     f"failures, fix in CRM and rerun", sorted(removed)))
         try:
             tpl.unlink()
         except OSError:
             pass
-        spec = _spec_check(out, member)       # checked from the file on disk
 
         if spec["failed"]:
             issues.append(Issue("WARNING", "output", f"{spec['failed']} spec check(s) failed - see the spec report "
@@ -882,7 +939,8 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                    "addresses_cleaned": addr_cleaned,
                    "overdue_rows": rows.overdue,
                    "dropped_closed_in_previous": dropped, "previous_rows": all_prev, "brand_previous_rows": brand_previous_rows,
-                   "left_out": left_out, "spec_checks": spec["checks"], "spec_failed": spec["failed"],
+                   "left_out": left_out, "format_left_out": len(removed), "spec_checks": spec["checks"],
+                   "spec_failed": spec["failed"],
                    "previous_date": prev_date.strftime("%d-%m-%Y") if prev_date else "",
                    "queries": int(queries["Loan No"].nunique()) if len(queries) else 0,
                    "closed_earlier_not_shown": closed_earlier, "duplicate_loans": len(dup_loans),

@@ -137,7 +137,9 @@
     if (!info.length) infoBlock.push(h("p", { class: "muted", text: "Nothing else to report." }));
 
     // format failures: one small line when clean
+    var fmtOut = d.spec.removed_loans || 0;
     if (d.spec.failed > 0) main.appendChild(h("div", { class: "err-box" }, h("b", { text: CF.plural(d.spec.failed, "format check") + " failed. " }), "The file does not follow CIBIL's format in these places."));
+    else if (fmtOut > 0) main.appendChild(h("div", { class: "warn-box" }, h("b", { text: CF.plural(fmtOut, "loan") + " failed CIBIL's format check and " + (fmtOut === 1 ? "was" : "were") + " left out of the file. " }), "The rest of the file passes every format check and can be downloaded. Download the format failures (csv) to see which field failed, fix those loans in CRM and make the file again."));
     else main.appendChild(h("div", { class: "fmt-ok", text: "No format failures." }));
 
     // 4. numbers
@@ -161,7 +163,7 @@
       links.appendChild(h("div", { class: "row wrapr" },
         fileLink(files.checklist, "Download checklist", false),
         files.queries ? fileLink(files.queries, "Download queries for CRM", false) : null,
-        files.spec_failures && d.spec.failed > 0 ? fileLink(files.spec_failures, "Download format failures (csv)", false) : null));
+        files.spec_failures && (d.spec.failed > 0 || (d.spec.removed_loans || 0) > 0) ? fileLink(files.spec_failures, "Download format failures (csv)", false) : null));
       links.appendChild(h("div", { class: "small muted", text: "File: " + files.cibil.name + " · " + CF.fmtSize(files.cibil.size) + " · file fingerprint " + files.cibil.sha256.slice(0, 12) + "..." }));
     };
     drawDl();

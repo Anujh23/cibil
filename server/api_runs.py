@@ -316,7 +316,7 @@ def create_run(request: Request,
     # normally covers only the current month; their status comes from the collections. Still listed in the checklist.
 
     out_sha = hashlib.sha256(br.template_xlsx).hexdigest()
-    spec_counts = {k: int(sp.get(k, 0) or 0) for k in ("checks", "passed", "failed", "warnings")}
+    spec_counts = {k: int(sp.get(k, 0) or 0) for k in ("checks", "passed", "failed", "warnings", "removed_loans")}
     counts = {k: v for k, v in s.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)}
     run = Run(brand_key=profile["key"], brand_label=profile["label"], cycle=cyc, report_date=asof, status="draft",
               is_test=bool(sample), created_by=user.id, output_name=br.output_name, output_sha256=out_sha,
