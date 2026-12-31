@@ -5,8 +5,10 @@ Nothing here raises on a messy file - problems come back as Issue objects in pla
 """
 from __future__ import annotations
 
+import codecs
 import csv
 import io
+import itertools
 import re
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -98,84 +100,356 @@ def _issue(level, kind, msg, loans=None) -> Issue:
 
 
 # ------------------------------------------------------------------ file reading
+# Files are STREAMED: rows are read one at a time and only the matched columns are kept, so memory follows the
+# columns we use, not the size of the export. Cell values are exactly what the old whole-file reading gave
+# (pd.read_excel(header=None, dtype=str) for .xlsx/.xls, the csv module for text files) - checked file by file.
+_READ_FAIL = ("We couldn't read '{}'. It may be damaged or not a real Excel/CSV file. "
+              "Try opening it in Excel and saving it again as .xlsx.")
+_PD_NA = frozenset(['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND', '1.#QNAN',
+                    '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null'])   # pandas' default NA strings
+_INTERN_MAX = 200_000          # share repeated cell texts (dates, statuses) per column, up to this many distinct
+
+
+class _NoCloseRaw(io.RawIOBase):
+    """Binary view of a file for TextIOWrapper that never closes the file underneath."""
+
+    def __init__(self, fh):
+        super().__init__()
+        self._fh = fh
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, pos, whence=0):
+        return self._fh.seek(pos, whence)
+
+    def tell(self):
+        return self._fh.tell()
+
+    def readinto(self, b):
+        d = self._fh.read(len(b))
+        n = len(d)
+        b[:n] = d
+        return n
+
+
 class _Src:
+    """One input file, opened for streaming. Only in-memory uploads (objects with getvalue) are held as bytes."""
+
     def __init__(self, file: Any):
         self.name = "file"
-        self.data: bytes | None = None
         self.error: str | None = None
+        self.size = 0
+        self._fh = None
+        self._own = False
+        self._head = b""
         try:
             if isinstance(file, (str, Path)):
                 p = Path(file)
                 self.name = p.name
-                self.data = p.read_bytes()
+                self._fh, self._own = open(p, "rb"), True
             else:
                 nm = getattr(file, "name", None)
                 self.name = Path(str(nm)).name if nm else "uploaded file"
                 if hasattr(file, "getvalue"):
                     d = file.getvalue()
+                    self._fh, self._own = io.BytesIO(d.encode("utf-8") if isinstance(d, str) else bytes(d)), True
                 else:
-                    if hasattr(file, "seek"):
-                        try:
+                    seek_ok = False
+                    try:
+                        seek_ok = bool(file.seekable()) if hasattr(file, "seekable") else hasattr(file, "seek")
+                        if seek_ok:
                             file.seek(0)
-                        except Exception:
-                            pass
-                    d = file.read()
-                if isinstance(d, str):
-                    d = d.encode("utf-8")
-                self.data = bytes(d)
+                    except Exception:
+                        seek_ok = False
+                    if seek_ok and isinstance(file.read(0), (bytes, bytearray)):
+                        self._fh = file                       # stream the caller's file (e.g. an upload on disk)
+                    else:                                     # text-mode or not seekable: read it, as before
+                        d = file.read()
+                        self._fh, self._own = io.BytesIO(d.encode("utf-8") if isinstance(d, str) else bytes(d)), True
+            self._fh.seek(0, 2)
+            self.size = self._fh.tell()
+            self._fh.seek(0)
+            self._head = self._fh.read(8) or b""
+            self._fh.seek(0)
         except Exception:
             self.error = f"We couldn't open '{self.name}'. Please check the file is not open in another program and upload it again."
-        if self.data is not None and len(self.data) == 0:
+        if self.error is None and self.size == 0:
             self.error = f"'{self.name}' is empty."
 
     @property
     def kind(self) -> str:
-        d = self.data or b""
+        d = self._head
         if d[:2] == b"PK":
             return "xlsx"
         if d[:4] == b"\xd0\xcf\x11\xe0":
             return "xls"
         return "csv"
 
+    def stream(self):
+        self._fh.seek(0)
+        return self._fh
 
-def _read_grid(src: _Src) -> tuple[list[list[str | None]] | None, Issue | None]:
-    """Whole sheet as a list of rows of text (None for blank)."""
-    k = src.kind
-    try:
-        if k == "xlsx":
-            df = pd.read_excel(io.BytesIO(src.data), header=None, dtype=str, engine="openpyxl")
-        elif k == "xls":
+    def read_all(self) -> bytes:
+        self._fh.seek(0)
+        return self._fh.read()
+
+    def close(self) -> None:
+        if self._own and self._fh is not None:
             try:
-                import xlrd  # noqa: F401
-            except ImportError:
-                return None, Issue("ERROR", "", f"'{src.name}' is an old-style Excel (.xls) file that we can't read here. "
-                                   "Please open it in Excel, choose File > Save As > Excel Workbook (.xlsx), and upload that.")
-            df = pd.read_excel(io.BytesIO(src.data), header=None, dtype=str, engine="xlrd")
-        else:
-            text = None
-            for enc in ("utf-8", "utf-8-sig", "cp1252"):
-                try:
-                    text = src.data.decode(enc)
-                    break
-                except UnicodeDecodeError:
+                self._fh.close()
+            except Exception:
+                pass
+
+
+def _pd_cell(cell) -> Any:
+    """pandas' OpenpyxlReader._convert_cell (pandas 2.3)."""
+    v = cell.value
+    if v is None:
+        return ""
+    t = cell.data_type
+    if t == "e":
+        return np.nan
+    if t == "n":
+        iv = int(v)
+        return iv if iv == v else float(v)
+    return v
+
+
+def _pd_bom(row: list) -> list:
+    """pandas PythonParser._check_for_bom: a BOM at the start of the sheet's first cell is dropped."""
+    if not row or not isinstance(row[0], str) or not row[0] or row[0][0] != "\ufeff":
+        return row
+    f = row[0]
+    if len(f) > 1 and f[1] == '"':
+        end = f[2:].index('"') + 2
+        new = f[2:end]
+        if len(f) > end + 1:
+            new += f[end + 1:]
+    else:
+        new = f[1:]
+    return [new] + row[1:]
+
+
+def _pd_text(v: Any) -> str | None:
+    """dtype=str + pandas' default NA strings + .where(notna, None) + _clean, as the old reading did."""
+    if isinstance(v, str):
+        return None if v in _PD_NA else _clean(v)
+    if isinstance(v, float) and v != v:
+        return None
+    return _clean(str(v))
+
+
+class _Rows:
+    """Rows of a file as lists of cleaned text (None for blank). Iterate once.
+    After project(width, keep), rows come back as only the `keep` cells, or None when the row is blank in its first
+    `width` cells. .error is set (and iteration stops) if the file can't be read; .has_data is False for a file with
+    no data at all. Both are final only once the rows have been read to the end."""
+
+    def __init__(self, src: _Src):
+        self.src = src
+        self.error: Issue | None = None
+        self.has_data = False
+        self._width: int | None = None
+        self._keep: list[int] = []
+
+    def project(self, width: int, keep: list[int]) -> None:
+        self._width, self._keep = width, keep
+
+    def _out(self, row: list) -> list | None:
+        if self._width is None:
+            return row
+        if not any(c is not None for c in row[: self._width]):
+            return None
+        n = len(row)
+        return [row[i] if i < n else None for i in self._keep]
+
+    def __iter__(self):
+        try:
+            k = self.src.kind
+            if k == "xlsx":
+                yield from self._xlsx()
+            elif k == "xls":
+                yield from self._xls()
+            else:
+                yield from self._csv()
+        except Exception:
+            self.error = Issue("ERROR", "", _READ_FAIL.format(self.src.name))
+
+    # .xlsx: openpyxl read-only, row by row - what pandas does, without holding the whole sheet
+    def _xlsx(self):
+        import openpyxl
+        wb = openpyxl.load_workbook(self.src.stream(), read_only=True, data_only=True, keep_links=False)
+        try:
+            sheet = wb.worksheets[0]
+            if wb.read_only:
+                sheet.reset_dimensions()
+            memo: dict[int, dict[int, Any]] = {}     # pandas sanitize_objects: 1/True and 0/False share one form
+            first = True
+            for cells in sheet.rows:
+                vals = [_pd_cell(c) for c in cells]
+                if not self.has_data and any(v != "" for v in vals):
+                    self.has_data = True
+                if first:
+                    vals = _pd_bom(vals)
+                    first = False
+                n = len(vals)
+                for i in (range(n) if self._width is None else [i for i in self._keep if i < n]):
+                    v = vals[i]
+                    if (v is True or v is False or type(v) is int) and v in (0, 1):
+                        m = memo.setdefault(i, {})
+                        key = int(v)
+                        if key in m:
+                            vals[i] = m[key]
+                        else:
+                            m[key] = v
+                if self._width is None:
+                    yield [_pd_text(v) for v in vals]
                     continue
-            if text is None:
-                text = src.data.decode("latin-1", errors="replace")
-            text = text.lstrip("﻿")
-            first = text[:5000].split("\n", 1)[0]
-            delim = max([",", "\t", ";", "|"], key=lambda c: first.count(c))
-            rows = [r for r in csv.reader(io.StringIO(text, newline=""), delimiter=delim)]
-            width = max((len(r) for r in rows), default=0)
-            rows = [r + [""] * (width - len(r)) for r in rows]
-            df = pd.DataFrame(rows, dtype=object)
-    except Exception:
-        return None, Issue("ERROR", "", f"We couldn't read '{src.name}'. It may be damaged or not a real Excel/CSV file. "
-                           "Try opening it in Excel and saving it again as .xlsx.")
-    if df.shape[0] == 0 or df.shape[1] == 0:
-        return None, Issue("ERROR", "", f"'{src.name}' has no data in it.")
-    df = df.astype(object).where(df.notna(), None)
-    grid = [[_clean(v) for v in row] for row in df.itertuples(index=False, name=None)]
-    return grid, None
+                w = min(self._width, n)
+                if not any(_pd_text(vals[i]) is not None for i in range(w)):
+                    yield None
+                    continue
+                yield [_pd_text(vals[i]) if i < n else None for i in self._keep]
+        finally:
+            wb.close()
+
+    # .xls: xlrd reads the whole workbook (these files stop at 65,536 rows), exactly as before
+    def _xls(self):
+        try:
+            import xlrd  # noqa: F401
+        except ImportError:
+            self.error = Issue("ERROR", "", f"'{self.src.name}' is an old-style Excel (.xls) file that we can't read here. "
+                               "Please open it in Excel, choose File > Save As > Excel Workbook (.xlsx), and upload that.")
+            return
+        df = pd.read_excel(io.BytesIO(self.src.read_all()), header=None, dtype=str, engine="xlrd")
+        if df.shape[0] == 0 or df.shape[1] == 0:
+            return
+        self.has_data = True
+        df = df.astype(object).where(df.notna(), None)
+        for row in df.itertuples(index=False, name=None):
+            yield self._out([_clean(v) for v in row])
+
+    # text: same encoding order and delimiter rule as before, decoded and split as a stream
+    def _csv(self):
+        fh = self.src.stream()
+        enc, errors = None, "strict"
+        for e in ("utf-8", "utf-8-sig", "cp1252"):
+            dec = codecs.getincrementaldecoder(e)()
+            fh.seek(0)
+            try:
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        dec.decode(b"", final=True)
+                        break
+                    dec.decode(chunk)
+            except UnicodeDecodeError:
+                continue
+            enc = e
+            break
+        if enc is None:
+            enc, errors = "latin-1", "replace"
+        delim = self._delimiter(enc, errors)
+        fh.seek(0)
+        tw = io.TextIOWrapper(io.BufferedReader(_NoCloseRaw(fh), 1 << 20), encoding=enc, errors=errors, newline="")
+        try:
+            def lines():
+                first = True
+                for line in tw:
+                    if first:
+                        first = False
+                        line = line.lstrip("\ufeff")
+                        if not line:
+                            continue
+                    yield line
+            for r in csv.reader(lines(), delimiter=delim):
+                if r:
+                    self.has_data = True
+                if self._width is None:
+                    yield [_clean(c) for c in r]
+                    continue
+                w = min(self._width, len(r))
+                if not any(_clean(r[i]) is not None for i in range(w)):
+                    yield None
+                    continue
+                n = len(r)
+                yield [_clean(r[i]) if i < n else None for i in self._keep]
+        finally:
+            tw.close()
+
+    def _delimiter(self, enc: str, errors: str) -> str:
+        """First line of the first 5000 characters (after any leading BOM); the most frequent of , TAB ; |"""
+        fh = self.src.stream()
+        tw = io.TextIOWrapper(io.BufferedReader(_NoCloseRaw(fh), 1 << 16), encoding=enc, errors=errors, newline="")
+        try:
+            buf = tw.read(5000)
+            while True:
+                s = buf.lstrip("\ufeff")
+                need = 5000 - len(s)
+                if need <= 0:
+                    break
+                more = tw.read(need)
+                if not more:
+                    break
+                buf += more
+        finally:
+            tw.close()
+        first = s[:5000].split("\n", 1)[0]
+        return max([",", "\t", ";", "|"], key=lambda c: first.count(c))
+
+
+def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool = False):
+    """Header = the best of the first 10 rows (_find_header), trailing blank heading cells dropped. Body = the rows
+    below it, cut/padded to the header width, fully blank rows dropped - and only the columns `select(header)`
+    returns are kept. -> (error Issue | None, header, header row index, {position: values}, n rows, select extra)."""
+    rows = _Rows(src)
+    it = iter(rows)
+    top = list(itertools.islice(it, 10))
+    hdr = _find_header(top, alias_keys) if top else 0
+    header = list(top[hdr]) if top else []
+    while header and header[-1] is None:
+        header.pop()
+    width = len(header)
+    keep, extra = select(header) if select else ([], None)
+    if header and not keep:
+        keep = [0]                     # keeps the row count when no column matched
+    cols: list[list] = [[] for _ in keep]
+    caches: list[dict | None] = [{} for _ in keep]
+    n = 0
+
+    def add(r):
+        nonlocal n
+        for k, v in enumerate(r):
+            c = caches[k]
+            if v is not None and c is not None:
+                v = c.setdefault(v, v)
+                if len(c) > _INTERN_MAX:
+                    caches[k] = None
+            cols[k].append(v)
+        n += 1
+
+    if header_only:
+        for _ in it:                   # read to the end: a damaged file gives the same answer as before
+            pass
+    else:
+        for r in top[hdr + 1:]:
+            r = r[:width]
+            if any(c is not None for c in r):
+                add([r[i] if i < len(r) else None for i in keep])
+        del top
+        rows.project(width, keep)
+        for r in it:
+            if r is not None:
+                add(r)
+    if rows.error:
+        return rows.error, header, hdr, {}, 0, extra
+    if not rows.has_data:
+        return Issue("ERROR", "", f"'{src.name}' has no data in it."), header, hdr, {}, 0, extra
+    return None, header, hdr, {k: cols[k] for k in range(len(keep))}, n, extra
 
 
 def _alias_keys(columns: list[tuple]) -> set[str]:
@@ -192,16 +466,6 @@ def _find_header(grid: list[list[str | None]], alias_keys: set[str]) -> int:
         if n > best_n:
             best, best_n = i, n
     return best
-
-
-def _table(grid, hdr: int) -> tuple[list[str | None], list[list[str | None]]]:
-    header = list(grid[hdr])
-    # trim trailing blank header cells
-    while header and header[-1] is None:
-        header.pop()
-    body = [r[: len(header)] + [None] * (len(header) - len(r)) for r in grid[hdr + 1:]]
-    body = [r for r in body if any(c is not None for c in r)]
-    return header, body
 
 
 # ------------------------------------------------------------------ column matching
@@ -429,35 +693,40 @@ def _roi_to_percent(vals: list, kind: str, issues: list[Issue]) -> list:
     return vals
 
 
-def _as_dataframe(body: list[list]) -> pd.DataFrame:
-    return pd.DataFrame(body, dtype=object) if body else pd.DataFrame(dtype=object)
-
-
 # ------------------------------------------------------------------ common pipeline
 def _common(file, kind: str, columns: list[tuple], overrides) -> tuple[LoadResult, pd.DataFrame | None, list, dict, list]:
+    """-> (result, raw table of ONLY the matched columns, header, {canonical: position in raw}, [])."""
     src = _Src(file)
-    res = LoadResult(kind=kind, source_name=src.name, df=None)
-    if src.error:
-        res.issues.append(Issue("ERROR", kind, src.error))
-        return res, None, [], {}, []
-    grid, err = _read_grid(src)
-    if err:
-        err.file = kind
-        res.issues.append(err)
-        return res, None, [], {}, []
-    hdr = _find_header(grid, _alias_keys(columns))
-    res.header_row = hdr
-    header, body = _table(grid, hdr)
-    found, iss = _match_columns(header, columns, overrides, kind)
-    res.issues.extend(iss)
-    res.mapping = {c: header[i] for c, i in found.items()}
-    res.issues.extend(_missing_required_issues(found, columns, header, kind))
-    raw = _as_dataframe(body)
-    if raw.shape[1] < len(header):                       # no data rows at all
-        raw = pd.DataFrame(columns=range(len(header)), dtype=object)
-    if raw.empty:
-        res.issues.append(Issue("ERROR", kind, f"No data rows found in '{src.name}' below the column headings."))
-    return res, raw, header, found, body
+    try:
+        res = LoadResult(kind=kind, source_name=src.name, df=None)
+        if src.error:
+            res.issues.append(Issue("ERROR", kind, src.error))
+            return res, None, [], {}, []
+
+        def select(header):
+            found, iss = _match_columns(header, columns, overrides, kind)
+            return sorted(set(found.values())), (found, iss)
+
+        err, header, hdr, cols, n, extra = _read_table(src, _alias_keys(columns), select)
+        if err:
+            err.file = kind
+            res.issues.append(err)
+            return res, None, [], {}, []
+        found, iss = extra
+        res.header_row = hdr
+        res.issues.extend(iss)
+        res.mapping = {c: header[i] for c, i in found.items()}
+        res.issues.extend(_missing_required_issues(found, columns, header, kind))
+        keep = sorted(set(found.values())) or ([0] if header else [])
+        pos = {i: k for k, i in enumerate(keep)}
+        found = {c: pos[i] for c, i in found.items()}
+        raw = pd.DataFrame(cols, dtype=object) if n else pd.DataFrame(columns=range(len(keep)), dtype=object)
+        del cols
+        if raw.empty:
+            res.issues.append(Issue("ERROR", kind, f"No data rows found in '{src.name}' below the column headings."))
+        return res, raw, header, found, []
+    finally:
+        src.close()
 
 
 def _loan_ids(raw: pd.DataFrame, found: dict) -> list[str]:
@@ -489,15 +758,14 @@ def _name_of(file) -> str:
 
 # ------------------------------------------------------------------ public API
 def source_columns(file) -> list[str]:
+    src = None
     try:
         src = _Src(file)
         if src.error:
             return []
-        grid, err = _read_grid(src)
+        err, header, *_ = _read_table(src, _ALL_ALIAS_KEYS, header_only=True)
         if err:
             return []
-        hdr = _find_header(grid, _ALL_ALIAS_KEYS)
-        header, _ = _table(grid, hdr)
         seen, out = set(), []
         for h in header:
             if h and h not in seen:
@@ -506,6 +774,9 @@ def source_columns(file) -> list[str]:
         return out
     except Exception:
         return []
+    finally:
+        if src is not None:
+            src.close()
 
 
 def load_disbursal(file, overrides: dict[str, str] | None = None) -> LoadResult:
@@ -713,6 +984,10 @@ def first_upload_base(member_id: str, short_name: str) -> LoadResult:
 def _load_previous(file) -> LoadResult:
     kind = "previous"
     src = _Src(file)
+    try:
+        file_bytes = None if src.error else src.read_all()      # kept whole: it is also the new file's template
+    finally:
+        src.close()
     res = LoadResult(kind=kind, source_name=src.name, df=None)
     if src.error:
         res.issues.append(Issue("ERROR", kind, src.error))
@@ -727,7 +1002,7 @@ def _load_previous(file) -> LoadResult:
         return res
     import openpyxl
     try:
-        wb = openpyxl.load_workbook(io.BytesIO(src.data), read_only=True, data_only=True)
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
     except Exception:
         res.issues.append(Issue("ERROR", kind, f"We couldn't read '{src.name}'. It may be damaged - please upload the original "
                                 "CIBIL upload file."))
@@ -789,7 +1064,7 @@ def _load_previous(file) -> LoadResult:
     res.header_row = TEMPLATE_HEADER_ROW - 1
     res.df = pd.DataFrame(data, columns=header, dtype=object)
     res.meta = {"member_id": member_id, "short_name": short_name, "cycle": cycle, "date_reported": d_rep,
-                "template_bytes": src.data}
+                "template_bytes": file_bytes}
     if res.df.empty:
         res.issues.append(Issue("WARNING", kind, "No account rows were found in this file."))
     return res
