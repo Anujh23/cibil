@@ -16,6 +16,7 @@ from cibil_core import inputs
 from cibil_core.compile import compile_inputs
 from cibil_core.profiles import detect_brand
 from cibil_core.schema import ADDRESS_COLUMNS, COLLECTION_COLUMNS, DISBURSAL_COLUMNS, Issue, LoadResult
+from cibil_core.store import RunStore, remove_stale
 
 from .auth import audit, current_user
 from .db import get_db
@@ -36,6 +37,28 @@ def _upload_mb() -> int:
 MAX_UPLOAD_MB = _upload_mb()
 MAX_UPLOAD: int | None = MAX_UPLOAD_MB * 1024 * 1024 if MAX_UPLOAD_MB else None
 HASH_CHUNK = 1024 * 1024
+
+# Rows of the uploaded files are kept in a temp SQLite file per request (deleted when the request ends), not in RAM,
+# so memory stays about the same however big the files are. RUN_STORE=0 = keep them in RAM (old way).
+USE_STORE = (os.environ.get("RUN_STORE") or "1").strip() != "0"
+
+
+_swept = False
+
+
+def run_store():
+    """FastAPI dependency: one RunStore per request; its temp folder is deleted when the request ends (also on
+    errors). None when RUN_STORE=0. The first request of a process also deletes folders a killed process left."""
+    global _swept
+    if USE_STORE and not _swept:
+        _swept = True
+        remove_stale()
+    st = RunStore() if USE_STORE else None
+    try:
+        yield st
+    finally:
+        if st is not None:
+            st.close()
 
 LOADERS = {"disbursal": ("load_disbursal", DISBURSAL_COLUMNS, "disbursal_date"),
            "collections": ("load_collections", COLLECTION_COLUMNS, "collected_date"),
@@ -98,15 +121,18 @@ def read_upload(up: UploadFile) -> Upload:
     return Upload(up.file, clean_name(up.filename))
 
 
-def load_one(kind: str, f: Upload, overrides: dict | None = None, keep_prefixes=None) -> LoadResult:
+def load_one(kind: str, f: Upload, overrides: dict | None = None, keep_prefixes=None,
+             store: RunStore | None = None) -> LoadResult:
     """Never raises. Mirrors app.load_cached (without the cache). keep_prefixes (brand loan-number prefixes): rows of
-    other products are dropped while the file is read, so memory follows the brand's rows, not the whole export."""
+    other products are dropped while the file is read, so memory follows the brand's rows, not the whole export.
+    store: the rows go to the request's temp store (result.stored) instead of RAM."""
     name = f.name
     try:
         f.seek(0)
+        extra = {"store": store} if store is not None else {}
         if kind == "previous":
-            return inputs.load_previous(f)
-        return getattr(inputs, LOADERS[kind][0])(f, overrides or None, keep_prefixes=keep_prefixes or None)
+            return inputs.load_previous(f, **extra)
+        return getattr(inputs, LOADERS[kind][0])(f, overrides or None, keep_prefixes=keep_prefixes or None, **extra)
     except Exception:  # noqa: BLE001 - details deliberately dropped (may hold customer values)
         return LoadResult(kind=kind, source_name=name, df=None, issues=[Issue("ERROR", kind, READ_FAIL)])
 
@@ -123,12 +149,29 @@ def missing_required(kind: str, res: LoadResult) -> list[str]:
     return [c for c, req, _t, _a in cols if req and c not in (res.mapping or {})]
 
 
-def date_range(df: pd.DataFrame | None, col: str | None, skipped: dict | None = None) -> dict | None:
-    """min/max of a date column; `skipped` (LoadResult.prefix_skip) adds the rows of other products dropped while
-    reading, so a file's range is the same as before the product filter."""
-    if df is None or col is None or col not in df.columns:
+def dates_of(src, col: str | None) -> list | None:
+    """The dates of a column (None = no such column): a DataFrame, or a LoadResult (rows in RAM or on disk -
+    for stored rows only the min and max, which is all the callers use)."""
+    if isinstance(src, LoadResult):
+        if src.stored is not None:
+            st = src.stored
+            if col is None or col not in st.columns:
+                return None
+            if col == st.date_col:
+                return [v for v in st.date_minmax() if v is not None]
+            return [v for v in st.column(col) if hasattr(v, "year") and not pd.isna(v)]
+        src = src.df
+    if src is None or col is None or col not in src.columns:
         return None
-    vals = [v for v in df[col].tolist() if hasattr(v, "year") and not pd.isna(v)]
+    return [v for v in src[col].tolist() if hasattr(v, "year") and not pd.isna(v)]
+
+
+def date_range(df, col: str | None, skipped: dict | None = None) -> dict | None:
+    """min/max of a date column (df: DataFrame or LoadResult); `skipped` (LoadResult.prefix_skip) adds the rows of
+    other products dropped while reading, so a file's range is the same as before the product filter."""
+    vals = dates_of(df, col)
+    if vals is None:
+        return None
     if skipped:
         vals += [v for v in (skipped.get("date_min"), skipped.get("date_max")) if v is not None]
     if not vals:
@@ -138,7 +181,7 @@ def date_range(df: pd.DataFrame | None, col: str | None, skipped: dict | None = 
 
 def file_rows(res: LoadResult) -> int:
     """Rows the loader kept, counting rows of other products dropped while reading (as before the filter)."""
-    return (0 if res.df is None else len(res.df)) + ((res.prefix_skip or {}).get("rows") or 0)
+    return res.n_rows + ((res.prefix_skip or {}).get("rows") or 0)
 
 
 def form_prefixes(raw: str | None) -> tuple[str, ...]:
@@ -164,7 +207,7 @@ def parse_overrides(raw: str | None) -> dict:
 
 
 def status_of(res: LoadResult) -> str:
-    if res.df is None or any(i.level == "ERROR" for i in res.issues):
+    if (res.df is None and res.stored is None) or any(i.level == "ERROR" for i in res.issues):
         return "errors"
     return "warnings" if any(i.level == "WARNING" for i in res.issues) else "ok"
 
@@ -181,7 +224,8 @@ def detected_brand_json(res: LoadResult) -> dict | None:
 @router.post("/api/files/inspect")
 def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), overrides: str = Form(""),
             prefixes: str = Form(""),
-            file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
+            file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db),
+            store: RunStore | None = Depends(run_store)):
     if kind not in KINDS:
         raise HTTPException(422, "Unknown file kind.")
     up = read_upload(file)
@@ -190,22 +234,24 @@ def inspect(request: Request, kind: str = Form(...), brand: str = Form(""), over
     bprof = profile_for(db, brand)
     # brand prefixes: the listed product's, else the ones the browser sent (Other brand / new brand); none = unfiltered
     pfx = tuple(bprof["account_prefixes"]) if bprof else form_prefixes(prefixes)
-    res = load_one(kind, up, ov if kind != "previous" else None, keep_prefixes=pfx if kind in MULTI else None)
+    res = load_one(kind, up, ov if kind != "previous" else None, keep_prefixes=pfx if kind in MULTI else None,
+                   store=store)
     issues = list(res.issues)
     rows = file_rows(res)
-    if kind in MULTI and pfx and res.df is not None:
+    no_rows = res.df is None and res.stored is None
+    if kind in MULTI and pfx and not no_rows:
         # cross-product guard (compile_inputs does it for a single file too, as in the app)
-        comb = compile_inputs(kind, [res], pfx)
+        comb = compile_inputs(kind, [res], pfx, store=store)
         issues += [i for i in comb.issues if str(i.file).endswith("(combined)")]
-        rows = 0 if comb.df is None else len(comb.df)
+        rows = comb.n_rows
         res_for_range = comb
     else:
         res_for_range = res
     out = {"kind": kind, "name": name, "size": up.size, "sha256": sha, "rows": rows,
-           "status": "errors" if any(i.level == "ERROR" for i in issues) or res.df is None
+           "status": "errors" if any(i.level == "ERROR" for i in issues) or no_rows
            else ("warnings" if any(i.level == "WARNING" for i in issues) else "ok"),
            "issues": issues_json(issues), "mapping": res.mapping or {}, "header_row": res.header_row,
-           "date_range": date_range(res_for_range.df, LOADERS[kind][2] if kind in LOADERS else None),
+           "date_range": date_range(res_for_range, LOADERS[kind][2] if kind in LOADERS else None),
            "missing_required": missing_required(kind, res), "meta": None, "detected_brand": None,
            "source_columns": []}
     if out["missing_required"]:

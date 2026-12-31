@@ -1,7 +1,7 @@
 # CIBIL File Desk - deployment (Render app + existing Render Postgres)
 
-Web app = `server/` (FastAPI + plain HTML/JS) + `cibil_core/` (engine). Uploaded files are processed in memory and
-never stored; the database keeps only users, run metadata (counts, file fingerprints) and the audit log - no
+Web app = `server/` (FastAPI + plain HTML/JS) + `cibil_core/` (engine). Uploaded files are processed per request in
+a temp folder on the server's disk (deleted when the request ends) and never stored; the database keeps only users, run metadata (counts, file fingerprints) and the audit log - no
 customer data. All app tables live in their own schema (`DB_SCHEMA=cibil_desk`), so a database that already holds
 other tables can be shared safely: the app only creates its schema and its missing tables, never drops or alters.
 
@@ -30,7 +30,8 @@ Changing `SECRET_KEY` logs everyone out.
 | `DB_SCHEMA` | Postgres schema for all app tables (`cibil_desk`); unset locally |
 | `TRACK_FROM` | first month on the Home page, `YYYY-MM` |
 | `DUE_DAYS` | days after the reporting date the upload is due (default 7) |
-| `MAX_UPLOAD_MB` | upload limit for all files of one run together, in MB (default `0` = no limit; set a number to cap it). Uploads are kept in temp files on disk, not in memory, so this only protects the server's disk. Uploads from anyone not signed in are refused before the file is read <br>RAM: files are read as a stream, so a run needs about 160 MB + 3x the size of the CSV files (Excel needs more and is much slower; prefer CSV for big exports). Starter (512 MB RAM) handles roughly 100 MB of files per run, Standard (2 GB) roughly 600 MB |
+| `MAX_UPLOAD_MB` | upload limit for all files of one run together, in MB (default `0` = no limit; set a number to cap it). Uploads are kept in temp files on disk, not in memory, so this only protects the server's disk. Uploads from anyone not signed in are refused before the file is read <br>RAM: rows are read as a stream and kept in a temp SQLite file per request (`RUN_STORE`), so a run needs about 150-300 MB whatever the file size (1 GB of mixed exports: about 280 MB) - Starter (512 MB) is enough. Temp disk: about half the size of the files, only while the request runs. Big Excel files are much slower than CSV |
+| `RUN_STORE` | `1` (default): rows of the uploaded files are kept in a temp SQLite file per request, deleted when it ends (RAM stays flat for big files); `0`: keep them in RAM (old way) |
 | `ALLOWED_ORIGINS` | extra allowed origins, comma separated (only for a custom domain setup) |
 
 ## Local run

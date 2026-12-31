@@ -18,8 +18,10 @@ from cibil_core.compile import compile_inputs
 from cibil_core.profiles import detect_brand, new_brand_profile
 from cibil_core.schema import ACCOUNT_COL, LoadResult
 
-from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, Upload, date_range, file_rows, issues_json, load_one,
-                        parse_overrides, read_upload)
+from cibil_core.store import RunStore
+
+from .api_files import (KIND_TITLES, KINDS, LOADERS, MULTI, Upload, date_range, dates_of, file_rows, issues_json,
+                        load_one, parse_overrides, read_upload, run_store)
 from .auth import audit, current_user
 from .db import get_db
 from .masking import table_json, mask_df
@@ -125,7 +127,8 @@ def create_run(request: Request,
                previous: UploadFile | None = File(None),
                disbursal: list[UploadFile] = File(...), collections: list[UploadFile] = File(...),
                addresses: list[UploadFile] = File(...),
-               user: User = Depends(current_user), db: Session = Depends(get_db)):
+               user: User = Depends(current_user), db: Session = Depends(get_db),
+               store: RunStore | None = Depends(run_store)):
     try:
         asof = date.fromisoformat(report_date)
     except ValueError:
@@ -151,7 +154,7 @@ def create_run(request: Request,
     else:
         pu = raw["previous"][0]
         prev_sha, prev_name = pu.sha256, pu.name
-        prev = load_one("previous", pu)
+        prev = load_one("previous", pu, store=store)
 
     # ---- brand / profile
     # A brand that is not in the product list is added to it automatically once its file is made without blockers
@@ -204,13 +207,14 @@ def create_run(request: Request,
     loaded: dict[str, LoadResult | None] = {"previous": prev}
     for kind in ("disbursal", "collections", "addresses"):
         # pfx: rows of other products are dropped while reading (memory follows the brand, not the whole export)
-        results = [load_one(kind, u, (ov_all.get(kind) or {}).get(u.name), keep_prefixes=pfx) for u in raw[kind]]
+        results = [load_one(kind, u, (ov_all.get(kind) or {}).get(u.name), keep_prefixes=pfx, store=store)
+                   for u in raw[kind]]
         for i, res in enumerate(results):          # per-file rows + date range (no customer data) for the run history
             im = next(x for x in inputs_meta if x["kind"] == kind and x["sha256"] == raw[kind][i].sha256 and "rows" not in x)
             im["rows"] = file_rows(res)
-            dr = date_range(res.df, LOADERS[kind][2], res.prefix_skip)
+            dr = date_range(res, LOADERS[kind][2], res.prefix_skip)
             im["date_min"], im["date_max"] = (dr["min"], dr["max"]) if dr else (None, None)
-        loaded[kind] = compile_inputs(kind, results, pfx)
+        loaded[kind] = compile_inputs(kind, results, pfx, store=store)
     raw.clear()
 
     # ---- pre-generate checks (port of app.py Step 2); ERROR = cannot build
@@ -233,7 +237,7 @@ def create_run(request: Request,
         if not r.ok:
             checks.append(_chk("ERROR", f"{title}: has errors", f"file_{kind}"))
         else:
-            checks.append(_chk("OK", f"{title}: OK ({len(r.df):,} rows)"))
+            checks.append(_chk("OK", f"{title}: OK ({r.n_rows:,} rows)"))
     if asof >= today():
         checks.append(_chk("ERROR", "Reporting date must be before today.", "date_future"))
     m = prev.meta or {}
@@ -279,8 +283,7 @@ def create_run(request: Request,
                             if c["level"] == "WARNING"]
     for kind, col, label in (("disbursal", "disbursal_date", "Disbursal export"),
                              ("collections", "collected_date", "Collection export")):
-        df = loaded[kind].df
-        vals = [v for v in df[col].tolist() if isinstance(v, date)] if col in df.columns else []
+        vals = [v for v in (dates_of(loaded[kind], col) or []) if isinstance(v, date)]
         if vals and max(vals) < asof:
             short = (asof - max(vals)).days
             warnings.append({"level": "WARNING", "code": f"stale_{kind}",

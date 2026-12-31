@@ -799,7 +799,8 @@ def test_run_drops_other_products_but_keeps_file_counts(user_c, monkeypatch, clo
     seen = {}
 
     def spy(profile, prev, d, c, a, asof, cycle, sample):
-        seen["loans"] = sorted(d.df["loan_no"])
+        seen["loans"] = sorted(d.df["loan_no"]) if d.df is not None else \
+            sorted(r[d.stored.columns.index("loan_no")] for r in d.stored.rows())      # rows on disk (RunStore)
         seen["warn"] = [i.message for i in d.issues if "another product" in i.message]
         return real(profile, prev, d, c, a, asof, cycle, sample)
     fake_build_factory(monkeypatch)

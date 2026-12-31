@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import bisect
 import codecs
+import shutil
+from array import array
 import csv
 import io
 import itertools
@@ -23,6 +25,7 @@ from .schema import (
     ACCOUNT_COL, ADDRESS_COLUMNS, CLOSING_STATUSES, COLLECTION_COLUMNS, CYCLES, DISBURSAL_COLUMNS,
     OPEN_STATUSES, TEMPLATE_HEADER_ROW, TEMPLATE_SHEET, WRITE_OFF_STATUSES, Issue, LoadResult,
 )
+from .store import RunStore, SeenSet, StoredRows, Writer, dord, skey
 
 # Standard row-10 headers of the official CIBIL upload template (exact text, incl. odd spacing).
 STANDARD_TEMPLATE_HEADERS = [
@@ -403,10 +406,13 @@ class _Rows:
         return max([",", "\t", ";", "|"], key=lambda c: first.count(c))
 
 
-def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool = False, make_filter=None):
+def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool = False, make_filter=None,
+                make_sink=None):
     """Header = the best of the first 10 rows (_find_header), trailing blank heading cells dropped. Body = the rows
     below it, cut/padded to the header width, fully blank rows dropped - and only the columns `select(header)`
-    returns are kept. -> (error Issue | None, header, header row index, {position: values}, n rows, select extra)."""
+    returns are kept. -> (error Issue | None, header, header row index, {position: values}, n rows, select extra).
+    make_sink(keep, extra) -> sink(row): every kept row goes to the sink instead of being kept (big files: the
+    loader converts and stores rows as they come; {position: values} is then empty)."""
     rows = _Rows(src)
     it = iter(rows)
     top = list(itertools.islice(it, 10))
@@ -419,12 +425,17 @@ def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool 
     if header and not keep:
         keep = [0]                     # keeps the row count when no column matched
     flt = make_filter(keep, extra) if make_filter else None     # False = row not stored (another product)
-    cols: list[list] = [[] for _ in keep]
+    sink = make_sink(keep, extra) if (make_sink and not header_only) else None
+    cols: list[list] = [[] for _ in keep] if sink is None else []
     caches: list[dict | None] = [{} for _ in keep]
     n = 0
 
     def add(r):
         nonlocal n
+        if sink is not None:
+            sink(r)
+            n += 1
+            return
         for k, v in enumerate(r):
             c = caches[k]
             if v is not None and c is not None:
@@ -453,7 +464,7 @@ def _read_table(src: _Src, alias_keys: set[str], select=None, header_only: bool 
         return rows.error, header, hdr, {}, 0, extra
     if not rows.has_data:
         return Issue("ERROR", "", f"'{src.name}' has no data in it."), header, hdr, {}, 0, extra
-    return None, header, hdr, {k: cols[k] for k in range(len(keep))}, n, extra
+    return None, header, hdr, ({k: cols[k] for k in range(len(keep))} if sink is None else {}), n, extra
 
 
 def _alias_keys(columns: list[tuple]) -> set[str]:
@@ -697,6 +708,110 @@ def _roi_to_percent(vals: list, kind: str, issues: list[Issue]) -> list:
     return vals
 
 
+# ------------------------------------------------------------------ streaming conversion (big files, RunStore)
+class _Samp:
+    """_sample() fed one loan at a time: the first 10 different non-empty loan numbers."""
+    __slots__ = ("out", "_seen")
+
+    def __init__(self):
+        self.out: list = []
+        self._seen: set = set()
+
+    def add(self, x) -> None:
+        if x and len(self.out) < _MAX_LOANS_SHOWN and x not in self._seen:
+            self._seen.add(x)
+            self.out.append(x)
+
+
+_NOHIT = object()
+_CONV_CACHE_MAX = 4_096          # per column: dates/statuses/amounts repeat, names/mobiles do not
+
+
+class _ConvStream:
+    """_convert_columns one row at a time: same values, and the same findings (counts + first loans) at the end.
+    Per-column parse caches are bounded, so memory does not grow with the file."""
+
+    def __init__(self, columns: list[tuple], found: dict[str, int], kind: str, quiet_blank: tuple = ()):
+        self.kind, self.quiet = kind, quiet_blank
+        self.cols = [(canon, req, typ, found.get(canon)) for canon, req, typ, _a in columns]
+        n = len(self.cols)
+        self.cache = [{} for _ in range(n)]
+        self.bad_n, self.blank_n = [0] * n, [0] * n
+        self.bad_s, self.blank_s = [_Samp() for _ in range(n)], [_Samp() for _ in range(n)]
+        self.roi = [j for j, c in enumerate(self.cols) if c[2] == "roi" and c[3] is not None]
+        self.roi_pos = {j: array("d") for j in self.roi}
+        st = [j for j, c in enumerate(self.cols) if c[0] == "status" and c[3] is not None]
+        self.lower = st[0] if (kind == "collections" and st) else None
+
+    def row(self, r: list, lid: str) -> list:
+        out = [None] * len(self.cols)
+        for j, (canon, req, typ, p) in enumerate(self.cols):
+            if p is None:
+                continue
+            v = r[p]
+            c = self.cache[j]
+            hit = c.get(v, _NOHIT)
+            if hit is _NOHIT:
+                if typ == "date":
+                    hit = _parse_date(v)
+                elif typ == "int":
+                    hit = _parse_int(v)
+                elif typ in ("decimal", "roi"):
+                    hit = _parse_dec(v)
+                else:
+                    hit = (_conv_str(canon, v), False)
+                if len(c) >= _CONV_CACHE_MAX:
+                    c.clear()
+                c[v] = hit
+            val, bad = hit
+            if bad:
+                self.bad_n[j] += 1
+                self.bad_s[j].add(lid)
+            elif val is None and req:
+                self.blank_n[j] += 1
+                self.blank_s[j].add(lid)
+            out[j] = val
+        if self.lower is not None and out[self.lower] is not None:
+            out[self.lower] = out[self.lower].lower()
+        for j in self.roi:
+            v = out[j]
+            if v is not None and v > 0:
+                self.roi_pos[j].append(float(v))
+        return out
+
+    def roi_fraction(self) -> dict[int, bool]:
+        """_roi_to_percent's decision per ROI column with any value > 0: True = fraction (x 100)."""
+        out = {}
+        for j, a in self.roi_pos.items():
+            if len(a):
+                nums = np.sort(np.frombuffer(a, dtype=np.float64))
+                p95 = nums[min(len(nums) - 1, int(round(0.95 * (len(nums) - 1))))]
+                out[j] = bool(p95 <= 0.05)
+        return out
+
+    def issues(self, roi_dec: dict[int, bool]) -> list[Issue]:
+        kind, out = self.kind, []
+        for j, (canon, req, typ, p) in enumerate(self.cols):
+            if p is None:
+                continue
+            if j in roi_dec:
+                out.append(Issue("INFO", kind, "Interest rate (ROI) in this file looks like a fraction (e.g. 0.01), so it "
+                                 "was read as percent per day (0.01 = 1.00% per day)." if roi_dec[j] else
+                                 "Interest rate (ROI) in this file looks like percent per day (e.g. 1.00 = 1% per day), "
+                                 "so it was used as it is.", []))
+            label = FRIENDLY.get(canon, canon)
+            if self.bad_n[j]:
+                out.append(Issue("WARNING", kind, f"{self.bad_n[j]} value(s) in '{label}' could not be read and were "
+                                 f"left empty (affected loans are listed).", self.bad_s[j].out))
+            if self.blank_n[j] and canon != "loan_no" and canon not in self.quiet:
+                out.append(Issue("WARNING", kind, f"{self.blank_n[j]} row(s) have no {label}.", self.blank_s[j].out))
+        return out
+
+
+def _roi_fix(v):
+    return None if v is None else (v * 100).normalize() if v != 0 else Decimal(0)
+
+
 # ------------------------------------------------------------------ common pipeline
 class _Skipped:
     """Rows of another product, dropped while reading (keep_prefixes). Keeps only what compile_inputs needs to report
@@ -706,7 +821,7 @@ class _Skipped:
 
     _DATE = {"disbursal": "disbursal_date", "collections": "collected_date"}
 
-    def __init__(self, kind: str, prefixes: tuple[str, ...], pos: dict[str, int]):
+    def __init__(self, kind: str, prefixes: tuple[str, ...], pos: dict[str, int], seen=None):
         from .compile import _prefix_of
         self._prefix_of = _prefix_of
         self.kind, self.prefixes = kind, prefixes
@@ -716,6 +831,7 @@ class _Skipped:
         self.smallest: list[str] = []
         self._small: set[str] = set()
         self._seen: set[str] | None = set() if kind == "disbursal" else None
+        self._seen_db = seen if kind == "disbursal" else None      # big runs: the set is on disk (store.SeenSet)
         self.date_min = self.date_max = None
         self._d = pos.get(self._DATE.get(kind, ""))
         self._amt = pos.get("amount") if kind == "collections" else None
@@ -732,7 +848,10 @@ class _Skipped:
 
     def add(self, ln: str, row: list) -> None:
         self.read += 1
-        if self._seen is not None:     # disbursal keeps the first row of a loan number
+        if self._seen_db is not None:  # disbursal keeps the first row of a loan number
+            if not self._seen_db.add(ln):
+                return
+        elif self._seen is not None:
             if ln in self._seen:
                 return
             self._seen.add(ln)
@@ -762,17 +881,20 @@ class _Skipped:
                 "smallest": list(self.smallest), "date_min": self.date_min, "date_max": self.date_max}
 
 
-def _common(file, kind: str, columns: list[tuple], overrides,
-            keep_prefixes=None) -> tuple[LoadResult, pd.DataFrame | None, list, dict, list]:
-    """-> (result, raw table of ONLY the matched columns, header, {canonical: position in raw}, []).
+def _common(file, kind: str, columns: list[tuple], overrides, keep_prefixes=None, make_sink=None,
+            seen=None) -> tuple[LoadResult, pd.DataFrame | None, list, dict, int | None]:
+    """-> (result, raw table of ONLY the matched columns, header, {canonical: position in raw}, rows).
+    rows = None when the file could not be read (result has the ERROR), 0 when there are no data rows.
     keep_prefixes: only rows whose loan number starts with one of these are stored (blank loan numbers are kept, so
-    the loader still reports them); other products are summarised in result.prefix_skip for compile_inputs."""
+    the loader still reports them); other products are summarised in result.prefix_skip for compile_inputs.
+    make_sink(found) -> sink(row): rows go to the sink one at a time (found = {canonical: position in the row})
+    and no raw table is built (raw is None); seen: store.SeenSet for the other-product summary (disbursal)."""
     src = _Src(file)
     try:
         res = LoadResult(kind=kind, source_name=src.name, df=None)
         if src.error:
             res.issues.append(Issue("ERROR", kind, src.error))
-            return res, None, [], {}, []
+            return res, None, [], {}, None
 
         def select(header):
             found, iss = _match_columns(header, columns, overrides, kind)
@@ -788,7 +910,7 @@ def _common(file, kind: str, columns: list[tuple], overrides,
                 return None
             at = {i: k for k, i in enumerate(keep)}
             li = at[found["loan_no"]]
-            skip = _Skipped(kind, pfx, {c: at[i] for c, i in found.items()})
+            skip = _Skipped(kind, pfx, {c: at[i] for c, i in found.items()}, seen=seen)
 
             def flt(row):            # same loan-number text as the loader (_conv_str) and compile_inputs (.strip())
                 ln = _conv_str("loan_no", row[li])
@@ -801,12 +923,16 @@ def _common(file, kind: str, columns: list[tuple], overrides,
                 return False
             return flt
 
+        def sink_of(keep, extra):
+            at = {i: k for k, i in enumerate(keep)}
+            return make_sink({c: at[i] for c, i in extra[0].items()})
         err, header, hdr, cols, n, extra = _read_table(src, _alias_keys(columns), select,
-                                                       make_filter=make_filter if pfx else None)
+                                                       make_filter=make_filter if pfx else None,
+                                                       make_sink=sink_of if make_sink is not None else None)
         if err:
             err.file = kind
             res.issues.append(err)
-            return res, None, [], {}, []
+            return res, None, [], {}, None
         found, iss = extra
         res.header_row = hdr
         res.issues.extend(iss)
@@ -815,13 +941,17 @@ def _common(file, kind: str, columns: list[tuple], overrides,
         keep = sorted(set(found.values())) or ([0] if header else [])
         pos = {i: k for k, i in enumerate(keep)}
         found = {c: pos[i] for c, i in found.items()}
-        raw = pd.DataFrame(cols, dtype=object) if n else pd.DataFrame(columns=range(len(keep)), dtype=object)
+        if make_sink is None:
+            raw = pd.DataFrame(cols, dtype=object) if n else pd.DataFrame(columns=range(len(keep)), dtype=object)
+            empty = raw.empty
+        else:
+            raw, empty = None, not (n and keep)        # = the raw table's .empty
         del cols
         if skip is not None:
             res.prefix_skip = skip.export()
-        if raw.empty and not (skip is not None and skip.read):    # only other products: compile_inputs says so
+        if empty and not (skip is not None and skip.read):    # only other products: compile_inputs says so
             res.issues.append(Issue("ERROR", kind, f"No data rows found in '{src.name}' below the column headings."))
-        return res, raw, header, found, []
+        return res, raw, header, found, 0 if empty else n
     finally:
         src.close()
 
@@ -876,8 +1006,12 @@ def source_columns(file) -> list[str]:
             src.close()
 
 
-def load_disbursal(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
-    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+def load_disbursal(file, overrides: dict[str, str] | None = None, keep_prefixes=None,
+              store: RunStore | None = None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common).
+    store: keep the rows on disk in this run's RunStore (result.stored, df None) - same rows and findings."""
+    if store is not None:
+        return _safe("disbursal", _name_of(file), lambda: _load_disbursal_store(file, overrides, keep_prefixes, store))
     return _safe("disbursal", _name_of(file), lambda: _load_disbursal(file, overrides, keep_prefixes))
 
 
@@ -938,8 +1072,12 @@ def _load_disbursal(file, overrides, keep_prefixes=None) -> LoadResult:
     return res
 
 
-def load_collections(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
-    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+def load_collections(file, overrides: dict[str, str] | None = None, keep_prefixes=None,
+              store: RunStore | None = None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common).
+    store: keep the rows on disk in this run's RunStore (result.stored, df None) - same rows and findings."""
+    if store is not None:
+        return _safe("collections", _name_of(file), lambda: _load_collections_store(file, overrides, keep_prefixes, store))
     return _safe("collections", _name_of(file), lambda: _load_collections(file, overrides, keep_prefixes))
 
 
@@ -973,8 +1111,12 @@ def _load_collections(file, overrides, keep_prefixes=None) -> LoadResult:
     return res
 
 
-def load_addresses(file, overrides: dict[str, str] | None = None, keep_prefixes=None) -> LoadResult:
-    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common)."""
+def load_addresses(file, overrides: dict[str, str] | None = None, keep_prefixes=None,
+              store: RunStore | None = None) -> LoadResult:
+    """keep_prefixes: brand loan-number prefixes - rows of other products are dropped while reading (see _common).
+    store: keep the rows on disk in this run's RunStore (result.stored, df None) - same rows and findings."""
+    if store is not None:
+        return _safe("addresses", _name_of(file), lambda: _load_addresses_store(file, overrides, keep_prefixes, store))
     return _safe("addresses", _name_of(file), lambda: _load_addresses(file, overrides, keep_prefixes))
 
 
@@ -1007,6 +1149,243 @@ def _load_addresses(file, overrides, keep_prefixes=None) -> LoadResult:
                                      df.loc[bad, "loan_no"].tolist()))
     res.df = df
     return res
+
+
+# ------------------------------------------------------------------ store mode (big files)
+# Same steps as the loaders above, a row at a time: rows are converted as they are read and written to the run's
+# temp SQLite store; the findings are counted on the way (same texts, counts and listed loans).
+_KNOWN_STATUS = CLOSING_STATUSES | OPEN_STATUSES | WRITE_OFF_STATUSES
+
+
+def _lid(r: list, li: int | None) -> str:
+    if li is None:
+        return ""
+    v = r[li]
+    return "" if _blank(v) else str(v).strip()
+
+
+def _stored(res: LoadResult, store: RunStore, table: str, columns: list[tuple], n: int, date_col: str | None):
+    res.stored = StoredRows(store, table, [c[0] for c in columns], n, date_col)
+    res.stored.loan_exact = True       # the loan column = the rows' loan_no text (compile_inputs can reuse the table)
+    return res
+
+
+def _load_disbursal_store(file, overrides, keep_prefixes, store: RunStore) -> LoadResult:
+    kind, columns = "disbursal", DISBURSAL_COLUMNS
+    names = [c[0] for c in columns]
+    t_raw = store.new_table("disb_raw")
+    w = Writer(store, t_raw)
+    S: dict[str, Any] = {"no_loan": 0}
+
+    def make_sink(found):
+        conv = S["conv"] = _ConvStream(columns, found, kind)
+        li = found.get("loan_no")
+
+        def sink(r):
+            lid = _lid(r, li)
+            if li is not None and not lid:
+                S["no_loan"] += 1          # rows without a loan number are dropped before converting
+                return
+            vals = conv.row(r, lid)
+            w.add(skey(vals[0]), None, tuple(vals))
+        return sink
+
+    with store.tx():
+        res, _raw, header, found, n = _common(file, kind, columns, overrides, keep_prefixes, make_sink,
+                                              seen=SeenSet(store) if keep_prefixes else None)
+        w.flush()
+    if not n:
+        store.drop(t_raw)
+        return res if n is None else _finish_empty(res, columns)
+    conv: _ConvStream = S["conv"]
+    if "loan_no" in found and S["no_loan"]:
+        res.issues.append(_issue("WARNING", kind, f"{S['no_loan']} row(s) have no loan number and were ignored."))
+    roi_dec = conv.roi_fraction()
+    res.issues.extend(conv.issues(roi_dec))
+    fix = [j for j, frac in roi_dec.items() if frac]
+    # duplicates: first row of each loan number is kept
+    store._seq += 1
+    dup = f"dup_{store._seq}"
+    store.con.execute(f"CREATE TABLE {dup} (ord INTEGER PRIMARY KEY, loan TEXT)")
+    if "loan_no" in found:
+        store.index_loan(t_raw)
+        with store.tx():
+            store.con.execute(f"INSERT INTO {dup} SELECT ord, loan FROM (SELECT ord, loan, ROW_NUMBER() OVER "
+                              f"(PARTITION BY loan ORDER BY ord) AS rn FROM {t_raw}) WHERE rn > 1")
+        nd = store.x(f"SELECT COUNT(*) FROM {dup}")[0][0]
+        if nd:
+            sm = _Samp()
+            for _o, ln in store.pages(dup, "ord, loan"):
+                sm.add(ln)
+                if len(sm.out) >= _MAX_LOANS_SHOWN:
+                    break
+            res.issues.append(Issue("WARNING", kind, f"{nd} loan number(s) appear more than once; only the first "
+                                    "row of each was kept.", sm.out))
+    # second pass: ROI as percent, status labels, repayment amount -> final table
+    ix = {c: i for i, c in enumerate(names)}
+    i_ln, i_st, i_rep, i_amt, i_roi, i_ten, i_dd = (ix[c] for c in ("loan_no", "status", "repayment_amount",
+                                                                     "loan_amount", "roi_pct_day", "tenure_days",
+                                                                     "disbursal_date"))
+    check_status = "status" in found
+    can_calc = all(c in found for c in ("loan_amount", "roi_pct_day", "tenure_days"))
+    have_col = "repayment_amount" in found
+    labels: set = set()
+    unk_n, unk_s, calc_n, calc_s = 0, _Samp(), 0, _Samp()
+    t_fin = store.new_table("disb")
+    wf = Writer(store, t_fin)
+    with store.tx():
+        for _o, b in store.pages(t_raw, "ord, data", f"ord NOT IN (SELECT ord FROM {dup})"):
+            v = list(_unpickle(b))
+            for j in fix:
+                v[j] = _roi_fix(v[j])
+            if check_status:
+                st = v[i_st]
+                if st is not None and st.strip().lower() not in _KNOWN_STATUS:
+                    labels.add(st)
+                    unk_n += 1
+                    unk_s.add(v[i_ln])
+            cur = v[i_rep]
+            if cur is None and can_calc and v[i_amt] is not None and v[i_roi] is not None and v[i_ten] is not None:
+                cur = Decimal(v[i_amt]) * (1 + v[i_roi] / 100 * Decimal(v[i_ten]))
+                cur = Decimal(int(cur)) if cur == cur.to_integral_value() else cur.normalize()
+                calc_n += 1
+                calc_s.add(v[i_ln])
+            v[i_rep] = cur
+            wf.add(skey(v[i_ln]), dord(v[i_dd]), tuple(v))
+        wf.flush()
+    store.drop(t_raw)
+    store.drop(dup)
+    if unk_n:
+        lab = sorted(labels)
+        res.issues.append(Issue("WARNING", kind, "Some loan status labels are not recognised: "
+                                + ", ".join(f"'{x}'" for x in lab[:10])
+                                + ". Please check these are spelled as expected.", unk_s.out))
+    if calc_n:
+        res.issues.append(Issue("INFO", kind, ("Repayment Amount was not filled for " if have_col else
+                                "There is no Repayment Amount column, so it was calculated (loan amount + interest) for ")
+                                + f"{calc_n} loan(s).", calc_s.out))
+    elif not have_col and not can_calc:
+        res.issues.append(_issue("WARNING", kind, "No Repayment Amount column and not enough information (amount, ROI, "
+                                 "tenure) to calculate it."))
+    return _stored(res, store, t_fin, columns, wf.n, "disbursal_date")
+
+
+def _load_collections_store(file, overrides, keep_prefixes, store: RunStore) -> LoadResult:
+    kind, columns = "collections", COLLECTION_COLUMNS
+    names = [c[0] for c in columns]
+    ix = {c: i for i, c in enumerate(names)}
+    t = store.new_table("coll")
+    w = Writer(store, t)
+    S: dict[str, Any] = {"nl": 0, "nd": 0, "na": 0, "any_nd": False, "any_na": False,
+                         "nd_s": _Samp(), "na_s": _Samp()}
+
+    def make_sink(found):
+        conv = S["conv"] = _ConvStream(columns, found, kind, quiet_blank=("collected_date", "amount"))
+        li = found.get("loan_no")
+        f_ln, f_d, f_a = "loan_no" in found, "collected_date" in found, "amount" in found
+        i_wo, i_pen, i_d, i_a = ix["wave_off"], ix["penalty"], ix["collected_date"], ix["amount"]
+        nd_s, na_s = S["nd_s"], S["na_s"]
+
+        def sink(r):
+            v = conv.row(r, _lid(r, li))
+            if v[i_wo] is None:
+                v[i_wo] = Decimal(0)
+            if v[i_pen] is None:
+                v[i_pen] = Decimal(0)
+            ln = v[0]
+            no_loan = f_ln and ln is None
+            no_date = f_d and v[i_d] is None
+            no_amt = f_a and v[i_a] is None
+            if no_loan:
+                S["nl"] += 1
+            if no_date:
+                S["any_nd"] = True
+                if not no_loan:
+                    S["nd"] += 1
+                if ln is not None:
+                    nd_s.add(ln)
+            if no_amt:
+                S["any_na"] = True
+                if not (no_date or no_loan):
+                    S["na"] += 1
+                if ln is not None:
+                    na_s.add(ln)
+            if not (no_loan or no_date or no_amt):
+                w.add(skey(ln), dord(v[i_d]), tuple(v))
+        return sink
+
+    with store.tx():
+        res, _raw, header, found, n = _common(file, kind, columns, overrides, keep_prefixes, make_sink)
+        w.flush()
+    if not n:
+        store.drop(t)
+        return res if n is None else _finish_empty(res, columns)
+    res.issues.extend(S["conv"].issues({}))
+    if "loan_no" in found and S["nl"]:
+        res.issues.append(_issue("WARNING", kind, f"{S['nl']} row(s) have no loan number and were dropped."))
+    if "collected_date" in found and S["any_nd"]:
+        res.issues.append(Issue("WARNING", kind, f"{S['nd']} row(s) have no collection date and were "
+                                "dropped.", S["nd_s"].out))
+    if "amount" in found and S["any_na"]:
+        res.issues.append(Issue("WARNING", kind, f"{S['na']} row(s) have no collected amount "
+                                "and were dropped.", S["na_s"].out))
+    return _stored(res, store, t, columns, w.n, "collected_date")
+
+
+def _load_addresses_store(file, overrides, keep_prefixes, store: RunStore) -> LoadResult:
+    kind, columns = "addresses", ADDRESS_COLUMNS
+    names = [c[0] for c in columns]
+    ix = {c: i for i, c in enumerate(names)}
+    t = store.new_table("addr")
+    w = Writer(store, t)
+    S: dict[str, Any] = {"nl": 0, "na": 0, "bp": 0, "na_s": _Samp(), "bp_s": _Samp()}
+
+    def make_sink(found):
+        conv = S["conv"] = _ConvStream(columns, found, kind, quiet_blank=("address",))
+        li = found.get("loan_no")
+        f_ln, f_ad, f_pin = "loan_no" in found, "address" in found, "pincode" in found
+        i_ad, i_pin = ix["address"], ix["pincode"]
+        na_s, bp_s = S["na_s"], S["bp_s"]
+
+        def sink(r):
+            v = conv.row(r, _lid(r, li))
+            ln = v[0]
+            if f_ln and ln is None:
+                S["nl"] += 1
+                return
+            if f_ad and v[i_ad] is None:
+                S["na"] += 1
+                if ln is not None:
+                    na_s.add(ln)
+                return
+            if f_pin:
+                pin = v[i_pin]
+                if pin is not None and len(pin) != 6:
+                    S["bp"] += 1
+                    bp_s.add(ln)
+            w.add(skey(ln), None, tuple(v))
+        return sink
+
+    with store.tx():
+        res, _raw, header, found, n = _common(file, kind, columns, overrides, keep_prefixes, make_sink)
+        w.flush()
+    if not n:
+        store.drop(t)
+        return res if n is None else _finish_empty(res, columns)
+    res.issues.extend(S["conv"].issues({}))
+    if "loan_no" in found and S["nl"]:
+        res.issues.append(_issue("INFO", kind, f"{S['nl']} row(s) with no loan number were ignored."))
+    if "address" in found and S["na"]:
+        res.issues.append(Issue("INFO", kind, f"{S['na']} row(s) with a blank address were ignored.", S["na_s"].out))
+    if "pincode" in found and S["bp"]:
+        res.issues.append(Issue("WARNING", kind, f"{S['bp']} address(es) have a pincode that is not 6 digits.",
+                                S["bp_s"].out))
+    return _stored(res, store, t, columns, w.n, None)
+
+
+def _unpickle(b):
+    import pickle
+    return pickle.loads(b)
 
 
 # ------------------------------------------------------------------ previous upload (official template)
@@ -1046,8 +1425,10 @@ def _ddmmyyyy(v: Any) -> date | None:
     return _mk(s[4:], s[2:4], s[:2])
 
 
-def load_previous(file) -> LoadResult:
-    return _safe("previous", _name_of(file), lambda: _load_previous(file))
+def load_previous(file, store: RunStore | None = None) -> LoadResult:
+    """store: rows kept on disk (result.stored); result.df then holds only the account number and account type
+    columns (brand detection / checks), and meta["template_path"] replaces meta["template_bytes"]."""
+    return _safe("previous", _name_of(file), lambda: _load_previous(file, store))
 
 
 # ------------------------------------------------------------------ first upload (no previous CIBIL file)
@@ -1081,11 +1462,18 @@ def first_upload_base(member_id: str, short_name: str) -> LoadResult:
     return res
 
 
-def _load_previous(file) -> LoadResult:
+def _load_previous(file, store: RunStore | None = None) -> LoadResult:
     kind = "previous"
     src = _Src(file)
+    tpl_path = None
     try:
-        file_bytes = None if src.error else src.read_all()      # kept whole: it is also the new file's template
+        if store is not None and not src.error:     # copied to the run's temp folder: it is the new file's template
+            tpl_path = store.file_path(f"previous_{id(src)}.xlsx")
+            with open(tpl_path, "wb") as fo:
+                shutil.copyfileobj(src.stream(), fo, 1 << 20)
+            file_bytes = None
+        else:
+            file_bytes = None if src.error else src.read_all()      # kept whole: it is also the new file's template
     finally:
         src.close()
     res = LoadResult(kind=kind, source_name=src.name, df=None)
@@ -1102,11 +1490,20 @@ def _load_previous(file) -> LoadResult:
         return res
     import openpyxl
     try:
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        wb = openpyxl.load_workbook(tpl_path if tpl_path else io.BytesIO(file_bytes), read_only=True, data_only=True)
     except Exception:
         res.issues.append(Issue("ERROR", kind, f"We couldn't read '{src.name}'. It may be damaged - please upload the original "
                                 "CIBIL upload file."))
         return res
+    try:
+        return _previous_rows(res, wb, src, file_bytes, tpl_path, store)
+    finally:
+        wb.close()          # read-only workbooks keep their file open (Windows: the temp folder could not be deleted)
+
+
+def _previous_rows(res: LoadResult, wb, src, file_bytes, tpl_path, store) -> LoadResult:
+    kind = "previous"
+    not_tpl = Issue("ERROR", kind, "This doesn't look like the CIBIL upload file (sheet 'Data Submission Form' not found).")
     if TEMPLATE_SHEET not in wb.sheetnames:
         res.issues.append(not_tpl)
         return res
@@ -1154,17 +1551,34 @@ def _load_previous(file) -> LoadResult:
     acc_i = header.index(ACCOUNT_COL)
     date_cols = [("date" in h.lower() or "birth" in h.lower()) for h in header]
     data = []
-    for r in ws.iter_rows(min_row=TEMPLATE_HEADER_ROW + 1, values_only=True):
-        r = list(r)
-        if acc_i >= len(r) or r[acc_i] is None or str(r[acc_i]).strip() == "":
-            break
-        r = r[: len(header)] + [None] * (len(header) - len(r))
-        data.append([_cell_text(v, date_cols[i]) for i, v in enumerate(r)])
-    wb.close()
+    if store is not None:      # rows on disk; only the two columns the checks use stay in memory
+        slim = [i for i, h in enumerate(header) if h in (ACCOUNT_COL, "Account Type")]
+        t = store.new_table("prev")
+        w = Writer(store, t)
+        with store.tx():
+            for r in ws.iter_rows(min_row=TEMPLATE_HEADER_ROW + 1, values_only=True):
+                r = list(r)
+                if acc_i >= len(r) or r[acc_i] is None or str(r[acc_i]).strip() == "":
+                    break
+                r = r[: len(header)] + [None] * (len(header) - len(r))
+                v = tuple(_cell_text(x, date_cols[i]) for i, x in enumerate(r))
+                w.add(skey(v[acc_i]), None, v)
+                data.append([v[i] for i in slim])
+            w.flush()
+        res.stored = StoredRows(store, t, header, w.n)
+        res.df = pd.DataFrame(data, columns=[header[i] for i in slim], dtype=object)
+        meta_tpl = {"template_path": tpl_path}
+    else:
+        for r in ws.iter_rows(min_row=TEMPLATE_HEADER_ROW + 1, values_only=True):
+            r = list(r)
+            if acc_i >= len(r) or r[acc_i] is None or str(r[acc_i]).strip() == "":
+                break
+            r = r[: len(header)] + [None] * (len(header) - len(r))
+            data.append([_cell_text(v, date_cols[i]) for i, v in enumerate(r)])
+        res.df = pd.DataFrame(data, columns=header, dtype=object)
+        meta_tpl = {"template_bytes": file_bytes}
     res.header_row = TEMPLATE_HEADER_ROW - 1
-    res.df = pd.DataFrame(data, columns=header, dtype=object)
-    res.meta = {"member_id": member_id, "short_name": short_name, "cycle": cycle, "date_reported": d_rep,
-                "template_bytes": file_bytes}
+    res.meta = {"member_id": member_id, "short_name": short_name, "cycle": cycle, "date_reported": d_rep, **meta_tpl}
     if res.df.empty:
         res.issues.append(Issue("WARNING", kind, "No account rows were found in this file."))
     return res

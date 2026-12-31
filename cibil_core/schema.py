@@ -107,10 +107,19 @@ class LoadResult:
                                                             #  "date_reported": date, "template_bytes": bytes}
     prefix_skip: dict[str, Any] | None = None   # rows of other products dropped while reading (keep_prefixes):
                                                 # {"prefixes","read","rows","by_prefix","smallest","date_min","date_max"}
+    stored: Any = None                          # store.StoredRows: the rows kept on disk in the run's RunStore
+                                                # (big files; df is then None - previous: df = account columns only)
 
     @property
     def ok(self) -> bool:
-        return self.df is not None and not any(i.level == "ERROR" for i in self.issues)
+        return (self.df is not None or self.stored is not None) and not any(i.level == "ERROR" for i in self.issues)
+
+    @property
+    def n_rows(self) -> int:
+        """Rows kept (stored rows or the DataFrame's rows; 0 when the file could not be read)."""
+        if self.stored is not None:
+            return len(self.stored)
+        return 0 if self.df is None else len(self.df)
 
 
 @dataclass
