@@ -93,6 +93,15 @@
 
     // 2. needs attention
     var att = [], info = [];
+    // collection-data guards (Anuj 2026-12-31) - the ones that can wrongly show a customer as a defaulter go first
+    var g11 = subTable(T.checklist, "11."), n11 = S.check_payment || g11.total;
+    if (n11) att.push(card({ sev: "warn", big: n11, title: CF.plural(n11, "loan") + " shown OPEN and overdue, but the disbursal sheet says closed",
+      text: "The collection export has no closing payment for them, so they go to CIBIL as unpaid (overdue \u20b9" + CF.inr(S.check_payment_overdue || 0) + " in total). If these customers paid, the payment is missing from the collection export.",
+      todo: " Check these payments before uploading. If they were paid, fix the collection export and make the file again.", table: g11 }));
+    var g10 = subTable(T.checklist, "10."), n10 = S.writeoff_conflicts || g10.total;
+    if (n10) att.push(card({ sev: "warn", big: n10, title: CF.plural(n10, "write-off") + " only in the collections - NOT reported as written off",
+      text: "The collection export books a write-off, but the disbursal sheet does not say Write Off, so these are reported as normal loans.",
+      todo: " Confirm in CRM. If they are written off, update the disbursal sheet and make the file again.", table: g10 }));
     var missedN = T.missed.total;
     if (missedN) att.push(card({ sev: "warn", big: missedN, title: CF.plural(missedN, "loan") + " not in the last CIBIL file (missed)",
       text: "Open in the disbursal export, but they were not in the last CIBIL file.",
@@ -115,6 +124,15 @@
     if (ign.total) att.push(card({ sev: "warn", big: ign.total, title: CF.plural(ign.total, "closed loan") + " left out",
       text: "Not in the last CIBIL file and already closed by the reporting date (or the collections do not show when they closed) — left out.",
       todo: " Confirm they are closed.", table: ign }));
+
+    var g12 = subTable(T.checklist, "12."), n12 = S.duplicate_payments || g12.total;
+    if (n12) att.push(card({ sev: "warn", big: n12, title: CF.plural(n12, "loan") + " with the same payment entered more than once",
+      text: "Same loan, date, amount and status more than once in the collection export. Every copy is counted as paid.",
+      todo: " Check they are not double entries. If they are, fix the collection export and make the file again.", table: g12 }));
+    var g13 = subTable(T.checklist, "13."), n13 = S.suspicious_payments || g13.total;
+    if (n13) att.push(card({ sev: "warn", big: n13, title: CF.plural(n13, "loan") + " with a suspicious payment",
+      text: "A payment dated before the loan was disbursed, or more than 1.5x what was due.",
+      todo: " Check the amount, date and loan number in the collection export.", table: g13 }));
 
     var warnList = d.warnings.filter(function (w) { return !SKIP_WARN[w.code] && w.level !== "INFO"; });
 

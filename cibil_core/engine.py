@@ -269,6 +269,23 @@ def team_name(raw) -> str:
 
 
 # ------------------------------------------------------------------ per-loan state
+def _prev_num(p_row, name: str):
+    """A number from the last CIBIL file's row by column name (spaces/case ignored: the template has
+    'Written- off Amount (Total) ' with a trailing space). None when blank."""
+    want = re.sub(r"\s+", " ", name).strip().lower()
+    for k, v in p_row.items():
+        if re.sub(r"\s+", " ", str(k)).strip().lower() == want:
+            return None if _blank(v) else _d(v)
+    return None
+
+
+def _written_off_in(p_row) -> bool:
+    """The last CIBIL file reported this loan as written off (Credit Facility Status 02)."""
+    if p_row is None:
+        return False
+    return _s(p_row.get("Credit Facility Status")).split(".")[0].lstrip("0") == "2"
+
+
 def economics(d_row, c_rows, p_row):
     """(loan amount, ROI % per day, tenure days, repay date, exact repayment, source) with fallbacks:
     disbursal export -> collection rows -> previous upload."""
@@ -317,6 +334,24 @@ def roll_forward(prof, d_row, c_rows, p_row, asof, prev_date):
     paid_x = sum((a for _, a, _ in c), D0)
     closing = [x for x in c if x[2] in CLOSING_STATUSES]
     notes = []
+    # Collection-data guards (Anuj 2026-12-31): flag, never change the numbers silently.
+    dup = [(k, n) for k, n in Counter(c).items() if n > 1]
+    if dup:                    # same loan + date + amount + status more than once (across files it is counted once)
+        (d0, a0, s0), n0 = dup[0]
+        notes.append(f"Same payment entered {n0} times in collections: {d0:%d-%m-%Y} Rs {half_up(a0):,} "
+                     f"({s0 or 'no status'})" + (f" and {len(dup) - 1} more" if len(dup) > 1 else "")
+                     + " - all counted; check it is not a double entry")
+    opened = (_date(d_row.get("disbursal_date")) if d_row is not None else
+              _date(p_row.get("Date Opened/Disbursed")) if p_row is not None else None)
+    early = [x[0] for x in c if opened and x[0] < opened]
+    if early:
+        notes.append(f"Check date: payment on {min(early):%d-%m-%Y} is before the disbursal date {opened:%d-%m-%Y}"
+                     f" - wrong date or wrong loan number")
+    if c:
+        max_due = R_x + penal_until(c[-1][0])
+        if max_due > 0 and paid_x > max_due * Decimal("1.5"):
+            notes.append(f"Check amount: paid Rs {half_up(paid_x):,} is more than 1.5x what was due "
+                         f"(Rs {half_up(max_due):,}) - wrong amount or a double entry")
     sheet = _s(d_row.get("status")) if d_row is not None else ""
     if not sheet and closing:
         kind = "SETTLED (03)" if any(x[2] == "settlement" for x in closing) else "closed"
@@ -366,6 +401,31 @@ def roll_forward(prof, d_row, c_rows, p_row, asof, prev_date):
         later_wo = [_date(r.get("collected_date")) for r in c_rows if _s(r.get("status")).lower() in WRITE_OFF_STATUSES
                     and _date(r.get("collected_date")) and _date(r["collected_date"]) > asof]
         sheet_wo = sheet.lower() in WRITE_OFF_STATUSES
+        prev_wo = _written_off_in(p_row)
+        if wo_rows and sheet and not sheet_wo and not prev_wo:
+            # a write-off only in the collections, disbursal says otherwise -> disbursal status wins (like closures)
+            notes.append(f"Write-off conflict: collections show a write-off on {max(wo_rows):%d-%m-%Y} but disbursal "
+                         f"says '{sheet}' - NOT reported as written off; confirm in CRM")
+            wo_rows = []
+        if prev_wo and not wo_rows:
+            # written off (02) in the last CIBIL file -> carried forward as it was (Anuj 2026-12-31); money received
+            # since the last file reduces the written-off amount
+            prev_total = _prev_num(p_row, "Written- off Amount (Total)")
+            prev_prin = _prev_num(p_row, "Written- off Principal Amount")
+            after = sum((a for d_, a, _ in c if prev_date and d_ > prev_date), D0)
+            if prev_total is None:            # blank in the last file -> rebuild it as of that file's date
+                upto = sum((a for d_, a, _ in c if not prev_date or d_ <= prev_date), D0)
+                prev_total = Decimal(max(half_up(R_x + penal_until(prev_date or asof) - upto), 0))
+            wo_total = max(half_up(prev_total - after), 0)
+            wo_principal = min(half_up(prev_prin) if prev_prin is not None else max(P - half_up(paid_x), 0), wo_total)
+            st.update({"written_off": True, "wo_date": None, "wo_total": wo_total, "wo_principal": wo_principal,
+                       "overdue": wo_total,
+                       "dpd": min((asof - repay).days, 900) if (repay and asof > repay and wo_total > 0) else 0})
+            notes.append(f"Written off in the last CIBIL file - carried forward as 02 (Written-off), written-off "
+                         f"{wo_total:,} (principal {wo_principal:,})"
+                         + (f"; Rs {half_up(after):,} received since the last file" if after > 0 else "")
+                         + (f"; disbursal says '{sheet}'" if sheet and not sheet_wo else ""))
+            return st
         if wo_rows or (sheet_wo and not later_wo):
             wo_date = max(wo_rows) if wo_rows else asof
             if not wo_rows:
@@ -403,6 +463,13 @@ def roll_forward(prof, d_row, c_rows, p_row, asof, prev_date):
     if repay and asof > repay:
         out = max(half_up(R_x + penal_until(asof) - paid_x), 0)
         st["overdue"], st["dpd"] = out, (min((asof - repay).days, 900) if out > 0 else 0)
+    if sheet.lower() in CLOSING_STATUSES and st["overdue"] > 0:
+        # disbursal says closed, collections have no closing payment, and it is past due -> it goes to CIBIL as a
+        # defaulter. Usually a payment missing from the collection export -> its own warning, not a quiet note.
+        notes[:] = [n for n in notes if "no closing payment by the reporting date" not in n]
+        notes.append(f"Check payment: disbursal says '{sheet}' but the collections have no closing payment - "
+                     f"reported OPEN with overdue {st['overdue']:,} (DPD {st['dpd']}); if the customer paid, the "
+                     f"payment is missing from the collection export")
     return st
 
 
@@ -518,6 +585,15 @@ def _loan_failures(spec: dict, accounts: set) -> dict:
 # ------------------------------------------------------------------ main entry
 def _group(note: str) -> str:
     n = note.lower()
+    # collection-data guards first (their texts also contain words of older groups)
+    if n.startswith("write-off conflict"):
+        return "10. Write-off only in collections -> NOT reported as written off"
+    if n.startswith("check payment"):
+        return "11. Disbursal says closed, no closing payment -> reported OPEN with overdue"
+    if n.startswith("same payment"):
+        return "12. Same payment entered more than once in collections"
+    if n.startswith("check amount") or n.startswith("check date"):
+        return "13. Suspicious payment - check amount / date"
     if n.startswith("query"):
         return "0. QUERY - payment received, customer not in disbursal export / last file"
     if n.startswith("ignored:"):
@@ -803,6 +879,13 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
     checklist = pd.DataFrame(ck, columns=["Group", "Loan No", "Mobile", "Disbursal Status", "In file as",
                                           "Overdue", "DPD", "Note"]).sort_values(["Group", "Loan No"])
     del ck
+    # collection-data guards: loans per group (a loan can have two notes in one group) + overdue at risk
+    _gn = checklist["Group"].str.split(".").str[0]
+    guards = {k: int(checklist.loc[_gn == g, "Loan No"].nunique()) for k, g in
+              (("writeoff_conflicts", "10"), ("check_payment", "11"), ("duplicate_payments", "12"),
+               ("suspicious_payments", "13"))}
+    guards["check_payment_overdue"] = int(pd.to_numeric(checklist.loc[_gn == "11", "Overdue"], errors="coerce")
+                                          .fillna(0).sum())
     lost = checklist[checklist["Group"].str.startswith("1.")]["Loan No"].tolist() if left_out else None
     # cases to show by name (Anuj 2026-12-08): not closed in the disbursal export but never in the last CIBIL file,
     # and in the last CIBIL file, not in the disbursal export, and closed/written off from the collections
@@ -894,7 +977,7 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                 "In file as": "not in file", "Overdue": (removed_rows.get(ln) or {}).get("Amt Overdue"),
                 "DPD": (removed_rows.get(ln) or {}).get("No of Days Past Due"),
                 "Note": f"Left out of the file: format check failed - {why}"} for ln, why in removed.items()],
-                columns=checklist.columns)
+                columns=checklist.columns).fillna("")
             checklist = pd.concat([checklist, extra], ignore_index=True).sort_values(["Group", "Loan No"])
             lost = checklist[checklist["Group"].str.startswith("1.")]["Loan No"].tolist()
             for df in (missed_df, no_sheet_df):
@@ -939,7 +1022,7 @@ def build(profile: dict, prev: LoadResult, disb: LoadResult, coll: LoadResult, a
                    "addresses_cleaned": addr_cleaned,
                    "overdue_rows": rows.overdue,
                    "dropped_closed_in_previous": dropped, "previous_rows": all_prev, "brand_previous_rows": brand_previous_rows,
-                   "left_out": left_out, "format_left_out": len(removed), "spec_checks": spec["checks"],
+                   "left_out": left_out, "format_left_out": len(removed), **guards, "spec_checks": spec["checks"],
                    "spec_failed": spec["failed"],
                    "previous_date": prev_date.strftime("%d-%m-%Y") if prev_date else "",
                    "queries": int(queries["Loan No"].nunique()) if len(queries) else 0,
